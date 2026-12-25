@@ -1,0 +1,35 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use elements, get_elem?, lengths, replicate, set
+from std.List use map, reverse
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- Orthogonal Subdomain Epoch Triple: (topology_epoch, track_epoch, material_epoch)
+-- Used across 3D Studio, PCB EDA (schematic, routing, drc_rules), and Blood Vibe Coding (spec, code, mocks).
+abbrev pub EpochTriple : Type 0
+EpochTriple = ℕ × ℕ × ℕ
+
+-- Monotonicity invariant: every committed mutation advances at least one orthogonal subdomain epoch
+-- while never rolling back any sibling subdomain epoch without an explicit rollback capability token.
+abbrev pub MonotonicAdvance : EpochTriple → EpochTriple → Type 0
+MonotonicAdvance (t0, k0, m0) (t1, k1, m1) =
+    (t0 ≤ t1) × (k0 ≤ k1) × (m0 ≤ m1) × ((t0 < t1) ⊎ (k0 < k1) ⊎ (m0 < m1))
+
+-- Disjoint Subdomain Non-Interference Predicate (jcode-inspired Scene-Shifting Formalization):
+-- Domain 0 = Topology/Schematic/Spec, Domain 1 = Track/Routing/Impl, Domain 2 = Material/Rules/Mocks.
+-- When a worker edits Domain 2 (Material), it only requires mat_epoch match; concurrent topology/track shifts
+-- are provably non-clashing on orthogonal memory slots.
+abbrev pub CanCommitOrthogonal : ℕ → EpochTriple → EpochTriple → Bool
+CanCommitOrthogonal dom (base_t, base_k, base_m) (cur_t, cur_k, cur_m) =
+    cond (eqb dom 0)
+        (eqb base_t cur_t)
+        (cond (eqb dom 1)
+            (eqb base_k cur_k && eqb base_t cur_t)
+            (eqb base_m cur_m))
+
+-- Wire ABI Magic Constant ("RT3D" = 0x52543344 = 1381250884)
+abbrev pub WireMagic : ℕ
+WireMagic = 1381250884

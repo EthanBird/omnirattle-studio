@@ -1,0 +1,11 @@
+fastcolab
+An independent Rust implementation of selected Google Colab CLI commands.
+
+Upstream: https://github.com/googlecolab/google-colab-cli
+Version: v0.8.1, commit e8c602a92302388b72ee2af14549ece191826757
+Copyright 2026 Google LLC. Licensed under the Apache License, Version 2.0.
+
+assets/README.md.txt and assets/SKILL.md.txt reproduce the upstream packaged text.
+assets/help.json contains generated plain-text help with the executable name and
+home directory normalized. Local overrides and the implementation in src/ are
+specific to fastcolab. This project is independent of Google.

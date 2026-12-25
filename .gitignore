@@ -1,0 +1,43 @@
+# Rust & Cargo Build Artifacts
+/target/
+/vendor/fastcolab/target/
+**/*.rs.bk
+*.pdb
+*.exp
+*.lib
+
+# Local Runtime State, Encrypted Credential Vault & Generated Artifacts (NEVER COMMIT)
+/storage/*
+!/storage/.gitkeep
+*.sqlite
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
+*.db
+
+# Frontend Dependencies & Local Builds
+/frontend/node_modules/
+/frontend/dist/
+/frontend/.vite/
+
+# Release Packaging Scratch
+/release-dist/
+*.zip
+SHA256SUMS.txt
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+*secret*
+*token*.json
+*oauth*.json
+*.pem
+*.key
+
+# OS & Editor Files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log

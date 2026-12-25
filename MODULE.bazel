@@ -1,0 +1,18 @@
+"""OmniRattle Universal Verifiable Agent Platform — Bazel Workspace Module.
+
+Links Anthropic's Rattle compiler & AnTT cubical proof assistant alongside
+bndrwe/bob's proved watertight 3D kernel and OmniRattle's formal extensions:
+  - //agent-core/rattle-arena: Universal orthogonal-subdomain Scene-Shifting Arena
+  - //cartridges/cartridge-3d-studio/rattle-3d-extensions: Verified SLERP & Swept-Volume CCD
+"""
+
+module(
+    name = "omnirattle_studio",
+    version = "0.3.0",
+)
+
+bazel_dep(name = "rattle", version = "0.1.0")
+local_path_override(
+    module_name = "rattle",
+    path = "third_party/rattle/rattle",
+)

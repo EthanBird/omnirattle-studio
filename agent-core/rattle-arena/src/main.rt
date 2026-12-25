@@ -1,0 +1,29 @@
+#![targets("x86_64-linux")]
+
+//! Verified x86-64 Linux stdio / binary-frame daemon entrypoint for OmniRattle Arena.
+//! Invoked directly on Linux servers, over multiplexed SSH (`RemoteSshBackend`),
+//! or inside Google Colab `/dev/shm` (`ColabLinuxBackend`).
+
+use crate::arena::{SubdomainEpochs, try_commit_subdomain, CommitOutcome, WIRE_MAGIC};
+
+#[total]
+pub fn parse_u32_le(buf: &[u8], offset: usize) -> u32
+    requires {
+        offset + 4 <= length buf.now
+    }
+{
+    let b0 = buf[offset] as u32;
+    let b1 = buf[offset + 1] as u32;
+    let b2 = buf[offset + 2] as u32;
+    let b3 = buf[offset + 3] as u32;
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+#[total]
+pub fn validate_frame_magic(header: &[u8]) -> bool
+    requires {
+        64 <= length header.now
+    }
+{
+    parse_u32_le(header, 0) == WIRE_MAGIC
+}

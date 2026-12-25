@@ -1,0 +1,5 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, length, ltb, true, ℕ, ⊤, ◌&&◌, ◌+◌, ◌<◌, ◌≡◌, ◌≤◌
+
+-- Proof obligations for 3D kinematics and swept-volume continuous collision audits.

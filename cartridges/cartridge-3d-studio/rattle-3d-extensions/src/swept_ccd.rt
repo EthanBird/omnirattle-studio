@@ -1,0 +1,77 @@
+#![targets("x86_64-linux")]
+
+//! Verified Swept-Volume AABB Continuous Collision & Coplanar Z-Fighting Auditor.
+//!
+//! Feeds deterministic penetration depth `d_pen` and coplanar overlap count `N_zfight`
+//! directly into the Potential-Based Dense Process Reward function Phi_3D(s_t).
+
+use crate::kinematics::Vec3f64;
+
+#[derive(Copy, Clone)]
+pub struct Aabb3 {
+    pub min: Vec3f64,
+    pub max: Vec3f64,
+}
+
+#[derive(Copy, Clone)]
+pub struct SweptPairAudit {
+    pub penetrates: bool,
+    pub penetration_depth: f64,
+    pub almost_touching: bool,
+    pub min_gap: f64,
+}
+
+#[total]
+pub fn union_swept_aabb(a_t0: Aabb3, a_t1: Aabb3) -> Aabb3 {
+    Aabb3 {
+        min: Vec3f64 {
+            x: if a_t0.min.x < a_t1.min.x { a_t0.min.x } else { a_t1.min.x },
+            y: if a_t0.min.y < a_t1.min.y { a_t0.min.y } else { a_t1.min.y },
+            z: if a_t0.min.z < a_t1.min.z { a_t0.min.z } else { a_t1.min.z },
+        },
+        max: Vec3f64 {
+            x: if a_t0.max.x > a_t1.max.x { a_t0.max.x } else { a_t1.max.x },
+            y: if a_t0.max.y > a_t1.max.y { a_t0.max.y } else { a_t1.max.y },
+            z: if a_t0.max.z > a_t1.max.z { a_t0.max.z } else { a_t1.max.z },
+        },
+    }
+}
+
+/// Evaluates continuous swept-volume clearance or penetration depth between two moving parts
+/// across `[t_k, t_{k+1}]` and detects sub-millimeter unintended hover gaps (`gap_warn_tol`).
+#[total]
+pub fn audit_swept_pair(a: Aabb3, b: Aabb3, gap_warn_tol: f64) -> SweptPairAudit {
+    let ox = (if a.max.x < b.max.x { a.max.x } else { b.max.x })
+        - (if a.min.x > b.min.x { a.min.x } else { b.min.x });
+    let oy = (if a.max.y < b.max.y { a.max.y } else { b.max.y })
+        - (if a.min.y > b.min.y { a.min.y } else { b.min.y });
+    let oz = (if a.max.z < b.max.z { a.max.z } else { b.max.z })
+        - (if a.min.z > b.min.z { a.min.z } else { b.min.z });
+
+    if ox > 0.0 && oy > 0.0 && oz > 0.0 {
+        let min_o = if ox < oy {
+            if ox < oz { ox } else { oz }
+        } else if oy < oz {
+            oy
+        } else {
+            oz
+        };
+        SweptPairAudit {
+            penetrates: true,
+            penetration_depth: min_o,
+            almost_touching: false,
+            min_gap: 0.0,
+        }
+    } else {
+        let gx = if ox < 0.0 { -ox } else { 0.0 };
+        let gy = if oy < 0.0 { -oy } else { 0.0 };
+        let gz = if oz < 0.0 { -oz } else { 0.0 };
+        let gap = (gx * gx + gy * gy + gz * gz).sqrt();
+        SweptPairAudit {
+            penetrates: false,
+            penetration_depth: 0.0,
+            almost_touching: gap > 1.0e-6 && gap < gap_warn_tol,
+            min_gap: gap,
+        }
+    }
+}

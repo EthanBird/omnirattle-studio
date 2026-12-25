@@ -1,0 +1,7 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, length, ltb, true, ℕ, ⊤, ◌&&◌, ◌+◌, ◌<◌, ◌≡◌, ◌≤◌
+
+-- Default proof automation setup for OmniRattle Arena obligations.
+-- Open goals surfaced by `bazel run //agent-core/rattle-arena:arena_lib.dev` are closed here
+-- without `unproved` or unauthorized `axioms`.

@@ -1,0 +1,2482 @@
+//! OmniRattle v3.0 Cross-Platform Web Gateway & Multi-Agent Control Plane (Built on Laravel Rust 0.5).
+
+pub mod agents;
+pub mod codex_provider;
+pub mod fastcolab_bridge;
+pub mod jcode_providers;
+pub mod ptc_js;
+pub mod routing;
+pub mod runtime_bus;
+pub mod store;
+pub mod token_layer;
+pub mod vault;
+
+use agents::{
+    StudioRuntimeState, cache_busted_artifact_url, default_workspace_root,
+    execute_btw_side_question, execute_streaming_agent_turn,
+    process_colab_approval_decision, resume_paused_tool_approval,
+    run_independent_multimodal_verifier,
+};
+use codex_provider::build_provider_target_with_bus;
+use laravel::Application;
+use laravel::ai;
+use laravel::axum::{
+    Json, Router as AxumRouter,
+    extract::{Path as AxumPath, Query, Request, State},
+    http::{HeaderValue, Method, StatusCode, header},
+    middleware::{self, Next as AxumNext},
+    response::{
+        IntoResponse, Response,
+        sse::{Event as AxumSseEvent, KeepAlive, Sse},
+    },
+    routing::{get, post},
+};
+use laravel::foundation::ApplicationBuilder;
+use omnirattle_cartridge_3d::Cartridge3dStudio;
+use omnirattle_cartridge_blood::CartridgeVibeBlood;
+use omnirattle_cartridge_pcb::CartridgePcbEda;
+use omnirattle_cartridge_spi::{CartridgeRegistry, wire_abi::SharedSceneArena};
+use routing::DynamicRoutingPolicy;
+use runtime_bus::{RuntimeEventBus, StudioSseEvent};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use store::{MiniAppRecord, StudioStore};
+use token_layer::DeferredToolRegistry;
+use vault::{
+    CHATGPT_CODEX_RESPONSES_BASE_URL, OAuthPkceChallenge, OPENAI_CODEX_PUBLIC_CLIENT_ID,
+    OPENAI_OAUTH_AUTHORIZE_URL, OPENAI_OAUTH_TOKEN_URL, discover_local_cli_credentials,
+    exchange_oauth_pkce_code,
+};
+
+#[derive(Clone)]
+pub struct CachedSpaceEval {
+    pub script_blake3: String,
+    pub compact_observation: String,
+    pub warnings: Vec<String>,
+    pub potential_score: f64,
+    pub watertight_ok: bool,
+    pub part_reports: Value,
+}
+
+pub struct GatewaySharedContext {
+    pub laravel_app: Application,
+    pub runtime: Arc<StudioRuntimeState>,
+    pub latest_oauth_challenge: Mutex<Option<OAuthPkceChallenge>>,
+    pub pending_colab_oauth: Arc<Mutex<Option<fastcolab_bridge::PendingColabWebOAuth>>>,
+    pub space_eval_cache: Mutex<HashMap<i64, CachedSpaceEval>>,
+    pub cached_fastcolab_status: Mutex<Option<(Instant, Value)>>,
+}
+
+pub(crate) static GLOBAL_CTX: OnceLock<Arc<GatewaySharedContext>> = OnceLock::new();
+
+pub fn build_shared_context(root: PathBuf) -> Result<Arc<GatewaySharedContext>, String> {
+    let storage_dir = root.join("storage");
+    let artifacts_dir = storage_dir.join("artifacts");
+    std::fs::create_dir_all(&artifacts_dir).map_err(|e| e.to_string())?;
+
+    let laravel_app = configure()
+        .for_testing(&root)
+        .with_env(
+            "APP_KEY",
+            "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        )
+        .create();
+
+    let master_key = std::env::var("APP_KEY")
+        .unwrap_or_else(|_| "omnirattle-v3-local-dev-master-key-change-in-prod".into());
+    let store = Arc::new(StudioStore::open(
+        &storage_dir.join("omnirattle.sqlite3"),
+        &master_key,
+    )?);
+
+    let vendor_bob_dir = root.join("vendor").join("bob");
+    let mut registry = CartridgeRegistry::new();
+    registry.register(Arc::new(Cartridge3dStudio::new(&vendor_bob_dir)));
+    registry.register(Arc::new(CartridgePcbEda));
+    registry.register(Arc::new(CartridgeVibeBlood));
+
+    let runtime = Arc::new(StudioRuntimeState {
+        store,
+        registry: Arc::new(registry),
+        arena: Arc::new(SharedSceneArena::new()),
+        deferred_tools: Arc::new(DeferredToolRegistry::new_builtin_catalog()),
+        event_bus: Arc::new(RuntimeEventBus::new()),
+        workspace_root: root.clone(),
+        artifacts_dir,
+        vendor_bob_dir,
+        colab_dispatcher_py: root
+            .join("cartridges")
+            .join("cartridge-3d-studio")
+            .join("colab-optix-worker")
+            .join("colab_gpu_dispatcher.py"),
+        subagent_sessions: Mutex::new(HashMap::new()),
+        subagent_waiters: Mutex::new(HashMap::new()),
+    });
+
+    Ok(Arc::new(GatewaySharedContext {
+        laravel_app,
+        runtime,
+        latest_oauth_challenge: Mutex::new(None),
+        pending_colab_oauth: Arc::new(Mutex::new(None)),
+        space_eval_cache: Mutex::new(HashMap::new()),
+        cached_fastcolab_status: Mutex::new(None),
+    }))
+}
+
+pub fn global_context() -> Arc<GatewaySharedContext> {
+    GLOBAL_CTX
+        .get_or_init(|| {
+            build_shared_context(default_workspace_root())
+                .expect("Failed initializing OmniRattle Studio context")
+        })
+        .clone()
+}
+
+async fn build_space_view(
+    ctx: &GatewaySharedContext,
+    space_id: i64,
+    force_regenerate_preview: bool,
+) -> Value {
+    let space_rec = match ctx.runtime.store.get_space(space_id) {
+        Ok(s) => s,
+        Err(_) => return json!({ "space_id": space_id }),
+    };
+    let actual_id = space_rec.id;
+    let cart_id = space_rec.cartridge_id.clone();
+    let script = space_rec.primary_script.clone();
+    let script_hash = blake3::hash(script.as_bytes()).to_hex().to_string();
+
+    let dir = &ctx.runtime.artifacts_dir;
+    let primary_artifact_exists = match cart_id.as_str() {
+        "pcb-eda" => dir.join(format!("space_{actual_id}_pcb.svg")).exists(),
+        "vibe-blood" => dir.join(format!("space_{actual_id}_blood_app.html")).exists(),
+        _ => dir.join(format!("space_{actual_id}_live.glb")).exists(),
+    };
+    let preview_exists = cart_id != "3d-studio"
+        || dir.join(format!("space_{actual_id}_preview.png")).exists();
+
+    let cached_hit = if !force_regenerate_preview && primary_artifact_exists && preview_exists {
+        ctx.space_eval_cache
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&actual_id).cloned())
+            .filter(|entry| entry.script_blake3 == script_hash)
+    } else {
+        None
+    };
+
+    let (compact_obs, warnings, potential_score, watertight_ok, part_reports) =
+        if let Some(hit) = cached_hit {
+            (
+                hit.compact_observation,
+                hit.warnings,
+                hit.potential_score,
+                hit.watertight_ok,
+                hit.part_reports,
+            )
+        } else {
+            let need_preview = force_regenerate_preview || !preview_exists;
+            let cart = ctx
+                .runtime
+                .registry
+                .get(&cart_id)
+                .or_else(|| ctx.runtime.registry.default_cartridge());
+
+            let mut c_obs = String::new();
+            let mut warns = Vec::new();
+            let mut pot_score = space_rec.last_potential;
+            let mut wt_ok = true;
+            let mut parts_val = Value::Array(Vec::new());
+
+            if let Some(c) = cart {
+                if let Ok(diff) = c
+                    .evaluate_and_score_potential(
+                        actual_id as u64,
+                        &script,
+                        need_preview,
+                        &ctx.runtime.artifacts_dir,
+                    )
+                    .await
+                {
+                    c_obs = diff.compact_observation;
+                    warns = diff.warnings;
+                    pot_score = diff.potential.phi_total();
+                    wt_ok = diff.ok && diff.potential.leaky_or_unrouted_count == 0;
+                }
+            }
+
+            if cart_id == "3d-studio" {
+                let c3d = Cartridge3dStudio::new(&ctx.runtime.vendor_bob_dir);
+                if let Ok((parts, _)) = c3d.inspect_parts_and_visibility(&script).await {
+                    parts_val = serde_json::to_value(parts).unwrap_or_else(|_| json!([]));
+                }
+            }
+
+            if let Ok(mut map) = ctx.space_eval_cache.lock() {
+                map.insert(
+                    actual_id,
+                    CachedSpaceEval {
+                        script_blake3: script_hash,
+                        compact_observation: c_obs.clone(),
+                        warnings: warns.clone(),
+                        potential_score: pot_score,
+                        watertight_ok: wt_ok,
+                        part_reports: parts_val.clone(),
+                    },
+                );
+            }
+
+            (c_obs, warns, pot_score, wt_ok, parts_val)
+        };
+    let glb_url = cache_busted_artifact_url(dir, &format!("space_{actual_id}_live.glb"));
+    let preview_url = cache_busted_artifact_url(dir, &format!("space_{actual_id}_preview.png"));
+    let contact_sheet_url =
+        cache_busted_artifact_url(dir, &format!("space_{actual_id}_contact_sheet.png"));
+    let anim_mp4_url = cache_busted_artifact_url(dir, &format!("space_{actual_id}_anim.mp4"));
+    let anim_gif_url = cache_busted_artifact_url(dir, &format!("space_{actual_id}_anim.gif"));
+    let pcb_svg_url = cache_busted_artifact_url(dir, &format!("space_{actual_id}_pcb.svg"));
+    let blood_html_url =
+        cache_busted_artifact_url(dir, &format!("space_{actual_id}_blood_app.html"));
+
+    let (active_constraints, _) = ctx
+        .runtime
+        .store
+        .active_constraints_capped_500_tok(actual_id)
+        .unwrap_or_default();
+    let all_constraints = ctx
+        .runtime
+        .store
+        .list_all_constraints(actual_id)
+        .unwrap_or_default();
+    let revisions = ctx
+        .runtime
+        .store
+        .list_space_revisions(actual_id, 20)
+        .unwrap_or_default();
+
+    json!({
+        "space_id": actual_id,
+        "slug": space_rec.slug,
+        "title": space_rec.title,
+        "cartridge_id": cart_id,
+        "epochs": {
+            "topo_epoch": space_rec.topo_epoch,
+            "track_epoch": space_rec.track_epoch,
+            "mat_epoch": space_rec.mat_epoch,
+        },
+        "compaction_window_id": space_rec.compaction_window_id,
+        "primary_script": script,
+        "track_keyframes": space_rec.track_keyframes_json,
+        "human_anchors": space_rec.human_anchors_json,
+        "compact_observation": compact_obs,
+        "parts": part_reports,
+        "warnings": warnings,
+        "potential_score": potential_score,
+        "watertight_ok": watertight_ok,
+        "glb_url": glb_url,
+        "preview_url": preview_url,
+        "contact_sheet_url": contact_sheet_url,
+        "anim_mp4_url": anim_mp4_url,
+        "anim_gif_url": anim_gif_url,
+        "pcb_svg_url": pcb_svg_url,
+        "blood_html_url": blood_html_url,
+        "active_constraints": active_constraints,
+        "all_constraints": all_constraints,
+        "revisions": revisions,
+    })
+}
+
+/// Cross-Origin Resource Sharing (CORS) middleware enabling full Frontend-Backend Separation
+/// across independent ports (`localhost:5173` -> `:8787`), Docker containers, or remote Linux servers.
+async fn decoupled_cors_middleware(req: Request, next: AxumNext) -> Response {
+    let configured_origin = std::env::var("OMNIRATTLE_CORS_ORIGIN").ok();
+    let req_origin = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(ToOwned::to_owned);
+
+    let allow_origin = configured_origin
+        .or(req_origin)
+        .unwrap_or_else(|| "*".to_string());
+
+    if req.method() == Method::OPTIONS {
+        let mut preflight = StatusCode::NO_CONTENT.into_response();
+        let headers = preflight.headers_mut();
+        if let Ok(hv) = HeaderValue::from_str(&allow_origin) {
+            headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, hv);
+        }
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            HeaderValue::from_static("GET, POST, PUT, PATCH, DELETE, OPTIONS"),
+        );
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            HeaderValue::from_static(
+                "Content-Type, Authorization, Accept, Cache-Control, X-Requested-With, X-OmniRattle-Key",
+            ),
+        );
+        headers.insert(
+            header::ACCESS_CONTROL_MAX_AGE,
+            HeaderValue::from_static("86400"),
+        );
+        return preflight;
+    }
+
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    if let Ok(hv) = HeaderValue::from_str(&allow_origin) {
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, hv);
+    }
+    headers.insert(
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static("Content-Type, Content-Length"),
+    );
+    resp
+}
+
+pub fn build_axum_router(ctx: Arc<GatewaySharedContext>) -> AxumRouter {
+    AxumRouter::new()
+        .route("/", get(api_service_health))
+        .route("/api/health", get(api_service_health))
+        .route("/up", get(|| async { "OK" }))
+        .route("/artifacts/{file}", get(serve_generated_artifact))
+        // Bootstrap, Workspaces, Revisions & Multi-Conversations
+        .route("/api/bootstrap", get(api_bootstrap))
+        .route("/api/spaces/switch", get(api_space_switch))
+        .route("/api/conversations/thread", get(api_conversation_thread))
+        .route("/api/events/subscribe", get(api_events_subscribe))
+        .route("/api/spaces/create", post(api_space_create))
+        .route("/api/spaces/duplicate", post(api_space_duplicate))
+        .route("/api/spaces/rename", post(api_space_rename))
+        .route("/api/spaces/delete", post(api_space_delete))
+        .route("/api/spaces/restore-revision", post(api_space_restore_revision))
+        .route("/api/conversations/create", post(api_conversation_create))
+        .route("/api/conversations/rename", post(api_conversation_rename))
+        .route("/api/conversations/delete", post(api_conversation_delete))
+        .route("/api/conversations/truncate", post(api_conversation_truncate))
+        // Dual-Surface Co-Editing, Local GPU Animation, CAD Export & Mini-Apps
+        .route("/api/studio/eval", post(api_studio_eval))
+        .route("/api/studio/tracks", post(api_studio_save_tracks))
+        .route("/api/studio/constraints", post(api_add_constraint))
+        .route("/api/studio/constraints/close", post(api_close_constraint))
+        .route("/api/studio/render-local-video", post(api_render_local_video))
+        .route("/api/studio/contact-sheet", post(api_render_contact_sheet))
+        .route("/api/studio/export-cad", post(api_export_cad))
+        .route("/api/studio/verify", post(api_run_verifier))
+        .route("/api/studio/miniapps/instantiate", post(api_miniapp_instantiate))
+        .route("/api/studio/miniapps/register", post(api_miniapp_register))
+        // Real-Time Multi-Agent Loop, Approvals, Steering, `/btw`, `/compact` & Swarm Tasks
+        .route("/api/agent/run", post(api_agent_run))
+        .route("/api/agent/approve-tool", post(api_agent_approve_tool))
+        .route("/api/agent/steer", post(api_agent_steer))
+        .route("/api/agent/btw", post(api_agent_btw))
+        .route("/api/agent/compact", post(api_agent_compact))
+        .route("/api/agent/tasks/cancel", post(api_agent_cancel_task))
+        // Model Auth Vault, Real OAuth PKCE, Local CLI Import, Live Ping & Routing Policy
+        .route("/api/models/oauth/start", post(api_oauth_start))
+        .route("/api/models/oauth/complete", post(api_oauth_complete))
+        .route("/api/models/scan-local-cli", get(api_scan_local_cli))
+        .route("/api/models/import-local-cli", post(api_import_local_cli))
+        .route("/api/models/credentials", post(api_save_credentials))
+        .route("/api/models/options", post(api_update_provider_options))
+        .route("/api/models/fetch-models", post(api_fetch_provider_models))
+        .route("/api/models/transport-telemetry", get(api_transport_telemetry))
+        .route("/api/models/disconnect", post(api_disconnect_provider))
+        .route("/api/models/test", post(api_test_provider))
+        .route("/api/models/routing-policy", post(api_save_routing_policy))
+        // Compute Fabric (Local GPU, Remote SSH Rattle Builders, FastColab & Colab Multi-GPU)
+        .route("/api/compute/local-hardware", get(api_local_hardware))
+        .route("/api/compute/ssh-nodes", post(api_add_ssh_node))
+        .route("/api/compute/ssh-delete", post(api_delete_ssh_node))
+        .route("/api/compute/ssh-test", post(api_test_ssh_node))
+        .route("/api/compute/fastcolab/status", get(api_fastcolab_status))
+        .route("/api/compute/fastcolab/auth/start", post(api_fastcolab_auth_start))
+        .route("/api/compute/fastcolab/auth/complete", post(api_fastcolab_auth_complete))
+        .route("/api/compute/fastcolab/sync", post(api_fastcolab_sync))
+        .route("/api/colab/status", get(api_colab_status))
+        .route("/api/colab/emergency-release", post(api_colab_emergency_release))
+        .route("/api/colab/approve", post(api_colab_approve))
+        .layer(middleware::from_fn(decoupled_cors_middleware))
+        .with_state(ctx)
+}
+
+pub fn configure() -> ApplicationBuilder {
+    Application::configure().with_routing(|routing, _| {
+        routing.health("/up");
+    })
+}
+
+async fn api_service_health(State(ctx): State<Arc<GatewaySharedContext>>) -> Json<Value> {
+    let cartridges: Vec<&str> = ctx
+        .runtime
+        .registry
+        .list_descriptors()
+        .into_iter()
+        .map(|d| d.id)
+        .collect();
+    Json(json!({
+        "ok": true,
+        "service": "omnirattle-agent-api",
+        "architecture": "decoupled_headless_api",
+        "version": "3.0.0",
+        "deferred_tools_count": ctx.runtime.deferred_tools.tool_count(),
+        "cartridges": cartridges,
+    }))
+}
+
+async fn serve_generated_artifact(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    AxumPath(file): AxumPath<String>,
+) -> Response {
+    let clean = PathBuf::from(&file);
+    if clean.components().count() != 1 {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    serve_static_file(&ctx.runtime.artifacts_dir.join(&file)).await
+}
+
+async fn serve_static_file(path: &std::path::Path) -> Response {
+    let Ok(bytes) = tokio::fs::read(path).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let mime = match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
+        "js" => "application/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "html" => "text/html; charset=utf-8",
+        "glb" => "model/gltf-binary",
+        "stl" => "model/stl",
+        "obj" => "text/plain; charset=utf-8",
+        "3mf" => "model/3mf",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "mp4" => "video/mp4",
+        "svg" => "image/svg+xml",
+        "csv" => "text/csv; charset=utf-8",
+        _ => "application/octet-stream",
+    };
+    ([(header::CONTENT_TYPE, mime)], bytes).into_response()
+}
+
+// ==================== SSE Live Event Bus Endpoint ====================
+
+async fn api_events_subscribe(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+) -> Sse<impl futures_util::Stream<Item = Result<AxumSseEvent, Infallible>>> {
+    let rx = ctx.runtime.event_bus.subscribe();
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        loop {
+            match rx.recv().await {
+                Ok(ev) => {
+                    let payload = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
+                    let sse_ev = AxumSseEvent::default().event("studio_event").data(payload);
+                    return Some((Ok(sse_ev), rx));
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    });
+    Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(12))
+            .text("keepalive"),
+    )
+}
+
+// ==================== Bootstrap, Spaces & Conversations ====================
+
+async fn api_bootstrap(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    let spaces = ctx.runtime.store.list_spaces().unwrap_or_default();
+    let requested_sid = q
+        .get("space_id")
+        .and_then(|s| s.parse::<i64>().ok())
+        .or_else(|| spaces.first().map(|s| s.id))
+        .unwrap_or(1);
+
+    let space = build_space_view(&ctx, requested_sid, false).await;
+    let actual_sid = space["space_id"].as_i64().unwrap_or(requested_sid);
+
+    let conversations = ctx
+        .runtime
+        .store
+        .list_conversations(actual_sid)
+        .unwrap_or_default();
+    let active_conv_id = q
+        .get("conversation_id")
+        .cloned()
+        .filter(|cid| conversations.iter().any(|c| &c.id == cid))
+        .or_else(|| conversations.first().map(|c| c.id.clone()))
+        .unwrap_or_else(|| {
+            ctx.runtime
+                .store
+                .ensure_default_conversation(actual_sid)
+                .map(|c| c.id)
+                .unwrap_or_default()
+        });
+
+    let messages = ctx
+        .runtime
+        .store
+        .list_studio_messages(&active_conv_id, false)
+        .unwrap_or_default();
+    let archived_segments = ctx
+        .runtime
+        .store
+        .retrieve_archived_transcripts(actual_sid, "", 20)
+        .unwrap_or_default();
+    let bunny_tasks = ctx
+        .runtime
+        .store
+        .list_bunny_tasks(actual_sid, 25)
+        .unwrap_or_default();
+    let mini_apps = ctx.runtime.store.list_mini_apps(None).unwrap_or_default();
+    let cartridges = ctx.runtime.registry.list_descriptors();
+    let providers = ctx
+        .runtime
+        .store
+        .list_provider_summaries()
+        .unwrap_or_default();
+    let detected_local_clis: Vec<_> = discover_local_cli_credentials()
+        .into_iter()
+        .map(|c| c.meta)
+        .collect();
+    let policy = ctx
+        .runtime
+        .store
+        .get_routing_policy(actual_sid)
+        .unwrap_or_default();
+    let compute_nodes = ctx.runtime.store.list_compute_nodes().unwrap_or_default();
+    let colab_jobs = ctx.runtime.store.list_colab_jobs().unwrap_or_default();
+    let reward_history = ctx
+        .runtime
+        .store
+        .list_trajectory_rewards(actual_sid, 40)
+        .unwrap_or_default();
+
+    let conversations_by_space = ctx
+        .runtime
+        .store
+        .list_all_conversations_by_space()
+        .unwrap_or_default();
+    let fastcolab_status = {
+        let cached = ctx
+            .cached_fastcolab_status
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .filter(|(ts, _)| ts.elapsed() < Duration::from_secs(30))
+            .map(|(_, val)| val);
+        if let Some(hit) = cached {
+            hit
+        } else {
+            let fresh = serde_json::to_value(
+                fastcolab_bridge::inspect_fastcolab_status(&ctx.runtime.workspace_root).await,
+            )
+            .unwrap_or(Value::Null);
+            if let Ok(mut g) = ctx.cached_fastcolab_status.lock() {
+                *g = Some((Instant::now(), fresh.clone()));
+            }
+            fresh
+        }
+    };
+    let transport_telemetry = jcode_providers::snapshot_transport_telemetry();
+
+    Json(json!({
+        "cartridges": cartridges,
+        "spaces": spaces,
+        "space": space,
+        "conversations": conversations,
+        "conversations_by_space": conversations_by_space,
+        "active_conversation_id": active_conv_id,
+        "messages": messages,
+        "archived_segments": archived_segments,
+        "bunny_tasks": bunny_tasks,
+        "mini_apps": mini_apps,
+        "deferred_tools": ctx.runtime.deferred_tools.list_all(),
+        "providers": providers,
+        "provider_catalog": jcode_providers::JCODE_PROVIDER_CATALOG,
+        "transport_telemetry": transport_telemetry,
+        "fastcolab_status": fastcolab_status,
+        "detected_local_clis": detected_local_clis,
+        "routing_policy": policy,
+        "compute_nodes": compute_nodes,
+        "colab_jobs": colab_jobs,
+        "reward_history": reward_history,
+    }))
+}
+
+/// Sub-millisecond conversation switch endpoint within the active project (pure indexed SQLite read, zero subprocesses).
+async fn api_conversation_thread(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    let cid = q.get("conversation_id").cloned().unwrap_or_default();
+    let messages = ctx
+        .runtime
+        .store
+        .list_studio_messages(&cid, false)
+        .unwrap_or_default();
+    Json(json!({
+        "ok": true,
+        "conversation_id": cid,
+        "messages": messages,
+    }))
+}
+
+/// Fast cross-project switch endpoint (~1-2 ms via `space_eval_cache`, skipping vault/CLI/FastColab scans).
+async fn api_space_switch(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    let requested_sid = q
+        .get("space_id")
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(1);
+    let space = build_space_view(&ctx, requested_sid, false).await;
+    let actual_sid = space["space_id"].as_i64().unwrap_or(requested_sid);
+
+    let conversations = ctx
+        .runtime
+        .store
+        .list_conversations(actual_sid)
+        .unwrap_or_default();
+    let active_conv_id = q
+        .get("conversation_id")
+        .cloned()
+        .filter(|cid| conversations.iter().any(|c| &c.id == cid))
+        .or_else(|| conversations.first().map(|c| c.id.clone()))
+        .unwrap_or_else(|| {
+            ctx.runtime
+                .store
+                .ensure_default_conversation(actual_sid)
+                .map(|c| c.id)
+                .unwrap_or_default()
+        });
+    let messages = ctx
+        .runtime
+        .store
+        .list_studio_messages(&active_conv_id, false)
+        .unwrap_or_default();
+    let bunny_tasks = ctx
+        .runtime
+        .store
+        .list_bunny_tasks(actual_sid, 25)
+        .unwrap_or_default();
+    let policy = ctx
+        .runtime
+        .store
+        .get_routing_policy(actual_sid)
+        .unwrap_or_default();
+    let colab_jobs = ctx.runtime.store.list_colab_jobs().unwrap_or_default();
+
+    Json(json!({
+        "ok": true,
+        "space": space,
+        "conversations": conversations,
+        "active_conversation_id": active_conv_id,
+        "messages": messages,
+        "bunny_tasks": bunny_tasks,
+        "routing_policy": policy,
+        "colab_jobs": colab_jobs,
+    }))
+}
+
+#[derive(Deserialize)]
+struct CreateSpaceInput {
+    title: String,
+    cartridge_id: String,
+    initial_script: Option<String>,
+}
+
+async fn api_space_create(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<CreateSpaceInput>,
+) -> Json<Value> {
+    match ctx.runtime.store.create_space(
+        &input.title,
+        &input.cartridge_id,
+        input.initial_script.as_deref(),
+    ) {
+        Ok(rec) => {
+            let _ = ctx.runtime.store.ensure_default_conversation(rec.id);
+            let space = build_space_view(&ctx, rec.id, true).await;
+            Json(json!({ "ok": true, "space": space }))
+        }
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
+struct DuplicateSpaceInput {
+    space_id: i64,
+}
+
+async fn api_space_duplicate(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<DuplicateSpaceInput>,
+) -> Json<Value> {
+    match ctx.runtime.store.duplicate_space(input.space_id) {
+        Ok(rec) => {
+            let space = build_space_view(&ctx, rec.id, true).await;
+            Json(json!({ "ok": true, "space": space }))
+        }
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
+struct RenameSpaceInput {
+    space_id: i64,
+    title: String,
+}
+
+async fn api_space_rename(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<RenameSpaceInput>,
+) -> Json<Value> {
+    let res = ctx.runtime.store.rename_space(input.space_id, &input.title);
+    Json(json!({ "ok": res.is_ok() }))
+}
+
+#[derive(Deserialize)]
+struct DeleteSpaceInput {
+    space_id: i64,
+}
+
+async fn api_space_delete(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<DeleteSpaceInput>,
+) -> Json<Value> {
+    match ctx.runtime.store.delete_space(input.space_id) {
+        Ok(()) => Json(json!({ "ok": true })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
+struct RestoreRevisionInput {
+    space_id: i64,
+    revision_id: i64,
+}
+
+async fn api_space_restore_revision(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<RestoreRevisionInput>,
+) -> Json<Value> {
+    match ctx
+        .runtime
+        .store
+        .restore_space_revision(input.space_id, input.revision_id)
+    {
+        Ok(_) => {
+            let space = build_space_view(&ctx, input.space_id, true).await;
+            Json(json!({ "ok": true, "space": space }))
+        }
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
+struct CreateConversationInput {
+    space_id: i64,
+    title: Option<String>,
+}
+
+async fn api_conversation_create(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<CreateConversationInput>,
+) -> Json<Value> {
+    let existing = ctx
+        .runtime
+        .store
+        .list_conversations(input.space_id)
+        .unwrap_or_default();
+    let max_num = existing
+        .iter()
+        .filter_map(|c| {
+            c.title
+                .rsplit_once('#')
+                .and_then(|(_, n)| n.trim().parse::<usize>().ok())
+        })
+        .max()
+        .unwrap_or(existing.len());
+    let title = input
+        .title
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("新对话 #{}", max_num.max(existing.len()) + 1));
+    match ctx.runtime.store.create_conversation(input.space_id, &title) {
+        Ok(conv) => Json(json!({ "ok": true, "conversation": conv })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
+struct RenameConversationInput {
+    conversation_id: String,
+    title: String,
+}
+
+async fn api_conversation_rename(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<RenameConversationInput>,
+) -> Json<Value> {
+    match ctx
+        .runtime
+        .store
+        .rename_conversation(&input.conversation_id, &input.title)
+    {
+        Ok(()) => Json(json!({ "ok": true })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
+struct DeleteConversationInput {
+    space_id: i64,
+    conversation_id: String,
+}
+
+async fn api_conversation_delete(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<DeleteConversationInput>,
+) -> Json<Value> {
+    match ctx
+        .runtime
+        .store
+        .delete_conversation(input.space_id, &input.conversation_id)
+    {
+        Ok(fallback_conv) => Json(json!({ "ok": true, "active_conversation": fallback_conv })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
+struct TruncateConversationInput {
+    conversation_id: String,
+    from_message_id: i64,
+}
+
+async fn api_conversation_truncate(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<TruncateConversationInput>,
+) -> Json<Value> {
+    match ctx
+        .runtime
+        .store
+        .truncate_conversation_from_message(&input.conversation_id, input.from_message_id)
+    {
+        Ok(()) => Json(json!({ "ok": true })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+// ==================== Dual-Surface Studio, Local GPU Video, CAD & Mini-Apps ====================
+
+#[derive(Deserialize)]
+struct EvalInput {
+    space_id: i64,
+    cartridge_id: String,
+    script: String,
+    generate_preview: bool,
+}
+
+async fn api_studio_eval(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<EvalInput>,
+) -> Json<Value> {
+    let ep = ctx
+        .runtime
+        .store
+        .update_space_script_and_potential(
+            input.space_id,
+            &input.cartridge_id,
+            &input.script,
+            0.0,
+        )
+        .unwrap_or(1);
+    let snap = ctx.runtime.arena.get_or_init(input.space_id as u64);
+    let _ = ctx.runtime.arena.commit_subdomain_mutation(
+        input.space_id as u64,
+        0,
+        snap.epochs,
+        &input.script,
+        0.0,
+    );
+    let space = build_space_view(&ctx, input.space_id, input.generate_preview).await;
+    let _ = ctx.runtime.store.record_space_revision(
+        input.space_id,
+        ep,
+        "human_coeditor",
+        "双表面源码手动协同更新",
+        &input.script,
+        space["potential_score"].as_f64().unwrap_or(0.0),
+        space["watertight_ok"].as_bool().unwrap_or(true),
+        space["compact_observation"].as_str().unwrap_or(""),
+    );
+    let refreshed = build_space_view(&ctx, input.space_id, false).await;
+    Json(json!({ "ok": true, "space": refreshed }))
+}
+
+#[derive(Deserialize)]
+struct SaveTracksInput {
+    space_id: i64,
+    tracks: Value,
+    human_anchors: Value,
+}
+
+async fn api_studio_save_tracks(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<SaveTracksInput>,
+) -> Json<Value> {
+    let res = ctx.runtime.store.update_space_tracks_and_anchors(
+        input.space_id,
+        &input.tracks,
+        &input.human_anchors,
+    );
+    Json(json!({ "ok": res.is_ok(), "track_epoch": res.unwrap_or(1) }))
+}
+
+#[derive(Deserialize)]
+struct ConstraintInput {
+    space_id: i64,
+    category: String,
+    verbatim_rule: String,
+}
+
+async fn api_add_constraint(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<ConstraintInput>,
+) -> Json<Value> {
+    let id = ctx
+        .runtime
+        .store
+        .add_constraint(input.space_id, &input.category, &input.verbatim_rule)
+        .unwrap_or(-1);
+    Json(json!({ "ok": id > 0, "id": id }))
+}
+
+#[derive(Deserialize)]
+struct CloseConstraintInput {
+    constraint_id: i64,
+    reason: Option<String>,
+}
+
+async fn api_close_constraint(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<CloseConstraintInput>,
+) -> Json<Value> {
+    let res = ctx.runtime.store.close_constraint(
+        input.constraint_id,
+        input.reason.as_deref().unwrap_or("Closed by user in UI"),
+    );
+    Json(json!({ "ok": res.is_ok() }))
+}
+
+#[derive(Deserialize)]
+struct LocalVideoRenderInput {
+    space_id: i64,
+    script: Option<String>,
+    frames: Option<u32>,
+    fps: Option<u32>,
+    spp: Option<u32>,
+    size: Option<u32>,
+    format: Option<String>,
+}
+
+async fn api_render_local_video(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<LocalVideoRenderInput>,
+) -> Json<Value> {
+    let (_, stored_script) = ctx
+        .runtime
+        .store
+        .get_space_script_and_cartridge(input.space_id)
+        .unwrap_or_default();
+    let code = input
+        .script
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(stored_script);
+    let px = input.size.unwrap_or(480);
+    let want_mp4 = input.format.as_deref().unwrap_or("mp4") != "gif";
+    let c3d = Cartridge3dStudio::new(&ctx.runtime.vendor_bob_dir);
+    match c3d
+        .render_local_animation(
+            input.space_id as u64,
+            &code,
+            &ctx.runtime.artifacts_dir,
+            input.frames.unwrap_or(36),
+            input.fps.unwrap_or(24),
+            input.spp.unwrap_or(14),
+            (px, px),
+            want_mp4,
+            true,
+        )
+        .await
+    {
+        Ok(res) => {
+            let fname = res
+                .media_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("anim.mp4");
+            let url = cache_busted_artifact_url(&ctx.runtime.artifacts_dir, fname);
+            Json(json!({
+                "ok": true,
+                "format": res.format,
+                "frames": res.frames,
+                "fps": res.fps,
+                "used_gpu": res.used_gpu,
+                "elapsed_ms": res.elapsed_ms,
+                "media_url": url,
+            }))
+        }
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
+struct ContactSheetInput {
+    space_id: i64,
+    script: Option<String>,
+    panel_px: Option<u32>,
+    spp: Option<u32>,
+}
+
+async fn api_render_contact_sheet(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<ContactSheetInput>,
+) -> Json<Value> {
+    let (_, stored_script) = ctx
+        .runtime
+        .store
+        .get_space_script_and_cartridge(input.space_id)
+        .unwrap_or_default();
+    let code = input
+        .script
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(stored_script);
+    let c3d = Cartridge3dStudio::new(&ctx.runtime.vendor_bob_dir);
+    match c3d
+        .render_4view_contact_sheet(
+            input.space_id as u64,
+            &code,
+            &ctx.runtime.artifacts_dir,
+            input.panel_px.unwrap_or(300),
+            input.spp.unwrap_or(12),
+            true,
+        )
+        .await
+    {
+        Ok(sheet) => {
+            let url = sheet
+                .composite_png_path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .and_then(|f| cache_busted_artifact_url(&ctx.runtime.artifacts_dir, f));
+            Json(json!({
+                "ok": true,
+                "elapsed_ms": sheet.elapsed_ms,
+                "contact_sheet_url": url,
+            }))
+        }
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
+struct ExportCadInput {
+    space_id: i64,
+    format: String,
+    script: Option<String>,
+}
+
+async fn api_export_cad(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<ExportCadInput>,
+) -> Json<Value> {
+    let (_, stored_script) = ctx
+        .runtime
+        .store
+        .get_space_script_and_cartridge(input.space_id)
+        .unwrap_or_default();
+    let code = input
+        .script
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(stored_script);
+    let fmt = input.format.trim_start_matches('.').to_lowercase();
+    let fname = format!("space_{}_export.{fmt}", input.space_id);
+    let out_path = ctx.runtime.artifacts_dir.join(&fname);
+    let c3d = Cartridge3dStudio::new(&ctx.runtime.vendor_bob_dir);
+    match c3d.export_cad_mesh(&code, &fmt, &out_path, true).await {
+        Ok(bytes) => Json(json!({
+            "ok": true,
+            "format": fmt,
+            "bytes": bytes,
+            "download_url": cache_busted_artifact_url(&ctx.runtime.artifacts_dir, &fname),
+        })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
+struct RunVerifierInput {
+    space_id: i64,
+    cartridge_id: String,
+    goal: String,
+}
+
+async fn api_run_verifier(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<RunVerifierInput>,
+) -> Json<Value> {
+    let rt = ctx.runtime.clone();
+    let res = ctx
+        .laravel_app
+        .scope(async move || {
+            run_independent_multimodal_verifier(
+                &rt,
+                input.space_id,
+                &input.cartridge_id,
+                &input.goal,
+                "manual_verify",
+                true,
+            )
+            .await
+        })
+        .await;
+    match res {
+        Ok(rep) => Json(json!({ "ok": true, "report": rep })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
+struct InstantiateMiniAppInput {
+    space_id: i64,
+    slug: String,
+    params: Value,
+    apply_to_workspace: Option<bool>,
+}
+
+async fn api_miniapp_instantiate(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<InstantiateMiniAppInput>,
+) -> Json<Value> {
+    match ctx
+        .runtime
+        .store
+        .instantiate_mini_app(&input.slug, &input.params)
+    {
+        Ok((app, rendered_script)) => {
+            let mut space_view = None;
+            if input.apply_to_workspace.unwrap_or(true) {
+                let ep = ctx
+                    .runtime
+                    .store
+                    .update_space_script_and_potential(
+                        input.space_id,
+                        &app.cartridge_id,
+                        &rendered_script,
+                        0.0,
+                    )
+                    .unwrap_or(1);
+                let sv = build_space_view(&ctx, input.space_id, true).await;
+                let _ = ctx.runtime.store.record_space_revision(
+                    input.space_id,
+                    ep,
+                    &format!("MiniApp:{}", app.slug),
+                    &format!("实例化参数化组件 {}", app.title),
+                    &rendered_script,
+                    sv["potential_score"].as_f64().unwrap_or(0.0),
+                    sv["watertight_ok"].as_bool().unwrap_or(true),
+                    sv["compact_observation"].as_str().unwrap_or(""),
+                );
+                space_view = Some(build_space_view(&ctx, input.space_id, false).await);
+            }
+            let mini_apps = ctx.runtime.store.list_mini_apps(None).unwrap_or_default();
+            Json(json!({
+                "ok": true,
+                "rendered_script": rendered_script,
+                "space": space_view,
+                "mini_apps": mini_apps,
+            }))
+        }
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+async fn api_miniapp_register(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(app): Json<MiniAppRecord>,
+) -> Json<Value> {
+    let res = ctx.runtime.store.upsert_mini_app(&app);
+    if res.is_ok() {
+        // Queue trailing window notice without mutating frozen system prefix (`arXiv:2612.13801` §3.4)
+        ctx.runtime.deferred_tools.push_trailing_window_notice(format!(
+            "Newly packaged Mini-App available: `{}` ({}) -> invoke via `miniapp_package_and_instantiate`.",
+            app.slug, app.title
+        ));
+    }
+    let mini_apps = ctx.runtime.store.list_mini_apps(None).unwrap_or_default();
+    Json(json!({ "ok": res.is_ok(), "mini_apps": mini_apps }))
+}
+
+// ==================== Multi-Agent Loop, Approvals, Steering, `/btw` & `/compact` ====================
+
+#[derive(Deserialize)]
+struct AgentRunInput {
+    space_id: i64,
+    conversation_id: Option<String>,
+    cartridge_id: String,
+    prompt: String,
+    current_script: String,
+    target_part: Option<String>,
+}
+
+async fn api_agent_run(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<AgentRunInput>,
+) -> Json<Value> {
+    let app = ctx.laravel_app.clone();
+    let app_inner = ctx.laravel_app.clone();
+    let rt = ctx.runtime.clone();
+    let cart_id = input.cartridge_id.clone();
+    let prompt = input.prompt.clone();
+    let cur_script = input.current_script.clone();
+    let conv_id = input.conversation_id.clone();
+    let target_part = input.target_part.clone();
+    let space_id = input.space_id;
+
+    let prompt_for_title = input.prompt.clone();
+    let store_for_title = ctx.runtime.store.clone();
+
+    // Execute inside `tokio::spawn` so transient LAN/browser HTTP drops never half-abort an active multi-subagent 3D turn!
+    let turn_handle = tokio::spawn(async move {
+        let res = app
+            .scope(async move || {
+                execute_streaming_agent_turn(
+                    app_inner,
+                    rt,
+                    space_id,
+                    conv_id,
+                    &cart_id,
+                    &prompt,
+                    &cur_script,
+                    target_part.as_deref(),
+                )
+                .await
+            })
+            .await;
+        if let Ok(ref out) = res {
+            store_for_title.auto_title_conversation_if_default(&out.conversation_id, &prompt_for_title);
+        }
+        res
+    });
+
+    let turn_res = match turn_handle.await {
+        Ok(r) => r,
+        Err(join_err) => Err(format!("Agent task join error: {join_err}")),
+    };
+
+    match turn_res {
+        Ok(outcome) => {
+            ctx.runtime
+                .store
+                .auto_title_conversation_if_default(&outcome.conversation_id, &input.prompt);
+            let space = build_space_view(&ctx, input.space_id, false).await;
+            let conversations = ctx
+                .runtime
+                .store
+                .list_conversations(input.space_id)
+                .unwrap_or_default();
+            let conversations_by_space = ctx
+                .runtime
+                .store
+                .list_all_conversations_by_space()
+                .unwrap_or_default();
+            let messages = ctx
+                .runtime
+                .store
+                .list_studio_messages(&outcome.conversation_id, false)
+                .unwrap_or_default();
+            let colab_jobs = ctx.runtime.store.list_colab_jobs().unwrap_or_default();
+            let bunny_tasks = ctx
+                .runtime
+                .store
+                .list_bunny_tasks(input.space_id, 25)
+                .unwrap_or_default();
+            let reward_history = ctx
+                .runtime
+                .store
+                .list_trajectory_rewards(input.space_id, 40)
+                .unwrap_or_default();
+
+            Json(json!({
+                "ok": true,
+                "run_id": outcome.run_id,
+                "conversation_id": outcome.conversation_id,
+                "message_id": outcome.message_id,
+                "reply": outcome.reply,
+                "thinking": outcome.thinking,
+                "regime_used": outcome.regime_used,
+                "model_used": outcome.model_used,
+                "aesthetic_lock_applied": outcome.aesthetic_lock_applied,
+                "step_reward": outcome.step_reward,
+                "pending_approvals": outcome.pending_approvals,
+                "pending_approval_job_id": outcome.pending_approval_job_id,
+                "verifier_report": outcome.verifier_report,
+                "setup_required": outcome.setup_required,
+                "space": space,
+                "conversations": conversations,
+                "conversations_by_space": conversations_by_space,
+                "messages": messages,
+                "colab_jobs": colab_jobs,
+                "bunny_tasks": bunny_tasks,
+                "reward_history": reward_history,
+            }))
+        }
+        Err(e) => Json(json!({ "ok": false, "reply": format!("执行异常: {e}"), "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
+struct ApproveToolInput {
+    conversation_id: String,
+    #[serde(alias = "call_id")]
+    tool_call_id: String,
+    action: String, // "approve" | "edit" | "reject"
+    edited_arguments: Option<Value>,
+    reject_reason: Option<String>,
+}
+
+async fn api_agent_approve_tool(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<ApproveToolInput>,
+) -> Json<Value> {
+    let app = ctx.laravel_app.clone();
+    let app_inner = ctx.laravel_app.clone();
+    let rt = ctx.runtime.clone();
+    let cid = input.conversation_id.clone();
+    let call_id = input.tool_call_id.clone();
+    let action = input.action.clone();
+    let edited = input.edited_arguments.clone();
+    let reason = input.reject_reason.clone();
+
+    let res = app
+        .scope(async move || {
+            resume_paused_tool_approval(
+                app_inner,
+                rt,
+                &cid,
+                &call_id,
+                &action,
+                edited,
+                reason,
+            )
+            .await
+        })
+        .await;
+
+    match res {
+        Ok(outcome) => {
+            let messages = ctx
+                .runtime
+                .store
+                .list_studio_messages(&outcome.conversation_id, false)
+                .unwrap_or_default();
+            let colab_jobs = ctx.runtime.store.list_colab_jobs().unwrap_or_default();
+            Json(json!({
+                "ok": true,
+                "reply": outcome.reply,
+                "messages": messages,
+                "colab_jobs": colab_jobs,
+            }))
+        }
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
+struct SteerRunInput {
+    run_id: String,
+    cancel: Option<bool>,
+    steer_message: Option<String>,
+}
+
+async fn api_agent_steer(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<SteerRunInput>,
+) -> Json<Value> {
+    let found = ctx.runtime.event_bus.steer_or_cancel_run(
+        &input.run_id,
+        input.cancel.unwrap_or(false),
+        input.steer_message,
+    );
+    Json(json!({ "ok": found }))
+}
+
+#[derive(Deserialize)]
+struct BtwInput {
+    space_id: i64,
+    conversation_id: Option<String>,
+    question: String,
+}
+
+async fn api_agent_btw(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<BtwInput>,
+) -> Json<Value> {
+    let rt = ctx.runtime.clone();
+    let res = ctx
+        .laravel_app
+        .scope(async move || {
+            execute_btw_side_question(rt, input.space_id, input.conversation_id, &input.question)
+                .await
+        })
+        .await;
+    match res {
+        Ok(v) => Json(v),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
+struct CompactInput {
+    space_id: i64,
+    conversation_id: String,
+}
+
+async fn api_agent_compact(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<CompactInput>,
+) -> Json<Value> {
+    match ctx.runtime.store.compact_conversation_history(
+        input.space_id,
+        &input.conversation_id,
+        4,
+        None,
+    ) {
+        Ok(Some(seg)) => {
+            ctx.runtime
+                .event_bus
+                .emit(StudioSseEvent::CompactionCompleted {
+                    space_id: input.space_id,
+                    conversation_id: input.conversation_id.clone(),
+                    segment_id: seg.segment_id.clone(),
+                    turn_range: seg.turn_range.clone(),
+                });
+            let messages = ctx
+                .runtime
+                .store
+                .list_studio_messages(&input.conversation_id, false)
+                .unwrap_or_default();
+            Json(json!({ "ok": true, "compacted": true, "segment": seg, "messages": messages }))
+        }
+        Ok(None) => Json(json!({
+            "ok": true,
+            "compacted": false,
+            "note": "当前活动消息条数较少，无需执行归档压缩。"
+        })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
+struct CancelTaskInput {
+    task_id: String,
+    space_id: i64,
+}
+
+async fn api_agent_cancel_task(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<CancelTaskInput>,
+) -> Json<Value> {
+    let _ = ctx.runtime.store.cancel_bunny_task(&input.task_id);
+    let tasks = ctx
+        .runtime
+        .store
+        .list_bunny_tasks(input.space_id, 25)
+        .unwrap_or_default();
+    Json(json!({ "ok": true, "bunny_tasks": tasks }))
+}
+
+// ==================== Model Vault, Real OAuth PKCE, Local CLI Import & Live Ping ====================
+
+async fn api_oauth_start(State(ctx): State<Arc<GatewaySharedContext>>) -> Json<Value> {
+    let challenge = OAuthPkceChallenge::generate(
+        OPENAI_CODEX_PUBLIC_CLIENT_ID,
+        OPENAI_OAUTH_AUTHORIZE_URL,
+        "http://localhost:1455/auth/callback",
+    );
+    *ctx.latest_oauth_challenge.lock().unwrap() = Some(challenge.clone());
+    Json(json!({
+        "authorize_url": challenge.authorize_url,
+        "state": challenge.state,
+        "code_challenge": challenge.code_challenge,
+    }))
+}
+
+#[derive(Deserialize)]
+struct OAuthCompleteInput {
+    callback_url_or_code: String,
+}
+
+async fn api_oauth_complete(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<OAuthCompleteInput>,
+) -> Json<Value> {
+    let (code, pasted_state) =
+        match OAuthPkceChallenge::parse_pasted_callback_or_code(&input.callback_url_or_code) {
+            Ok(pair) => pair,
+            Err(e) => return Json(json!({ "ok": false, "error": e })),
+        };
+
+    let stored_challenge = ctx.latest_oauth_challenge.lock().unwrap().clone();
+    let challenge = match stored_challenge {
+        Some(ch) => {
+            if let Some(st) = &pasted_state {
+                if st != &ch.state {
+                    return Json(json!({
+                        "ok": false,
+                        "error": "OAuth PKCE state mismatch; please click Start OAuth Login again."
+                    }));
+                }
+            }
+            ch
+        }
+        None => OAuthPkceChallenge::generate(
+            OPENAI_CODEX_PUBLIC_CLIENT_ID,
+            OPENAI_OAUTH_AUTHORIZE_URL,
+            "http://localhost:1455/auth/callback",
+        ),
+    };
+
+    match exchange_oauth_pkce_code(OPENAI_OAUTH_TOKEN_URL, &challenge, &code).await {
+        Ok(tokens) => {
+            let res = ctx.runtime.store.upsert_provider_credential_full(
+                "chatgpt-oauth",
+                "ChatGPT / Codex OAuth (PKCE)",
+                "codex_oauth",
+                CHATGPT_CODEX_RESPONSES_BASE_URL,
+                "gpt-6.3-astra",
+                &tokens.access_token,
+                tokens.refresh_token.as_deref(),
+                tokens.account_id.as_deref(),
+                tokens.expires_at_unix,
+            );
+            Json(json!({
+                "ok": res.is_ok(),
+                "has_account_id": tokens.account_id.is_some(),
+                "has_refresh_token": tokens.refresh_token.is_some(),
+            }))
+        }
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+async fn api_scan_local_cli() -> Json<Value> {
+    let items: Vec<_> = discover_local_cli_credentials()
+        .into_iter()
+        .map(|c| c.meta)
+        .collect();
+    Json(json!({ "ok": true, "detected": items }))
+}
+
+#[derive(Deserialize)]
+struct ImportLocalCliInput {
+    source_id: String,
+}
+
+async fn api_import_local_cli(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<ImportLocalCliInput>,
+) -> Json<Value> {
+    let found = discover_local_cli_credentials()
+        .into_iter()
+        .find(|c| c.meta.source_id == input.source_id);
+    let Some(cred) = found else {
+        return Json(json!({
+            "ok": false,
+            "error": format!("Local CLI credential source '{}' not found", input.source_id)
+        }));
+    };
+
+    match ctx.runtime.store.upsert_provider_credential_full(
+        &cred.meta.provider_slug,
+        &cred.meta.display_name,
+        &cred.meta.auth_kind,
+        &cred.meta.base_url,
+        &cred.meta.detected_model,
+        &cred.access_secret,
+        cred.refresh_token.as_deref(),
+        cred.account_id.as_deref(),
+        cred.expires_at,
+    ) {
+        Ok(()) => {
+            let providers = ctx
+                .runtime
+                .store
+                .list_provider_summaries()
+                .unwrap_or_default();
+            Json(json!({
+                "ok": true,
+                "imported_provider": cred.meta.provider_slug,
+                "detected_model": cred.meta.detected_model,
+                "providers": providers,
+            }))
+        }
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
+struct SaveCredentialInput {
+    provider_slug: String,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    auth_kind: Option<String>,
+    base_url: String,
+    default_model: String,
+    #[serde(default)]
+    api_key: String,
+    #[serde(default)]
+    extra_options: Option<Value>,
+}
+
+async fn api_save_credentials(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<SaveCredentialInput>,
+) -> Json<Value> {
+    let cat = jcode_providers::find_catalog_entry(&input.provider_slug);
+    let disp = input
+        .display_name
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| cat.map(|c| c.display_name.to_string()))
+        .unwrap_or_else(|| input.provider_slug.to_uppercase());
+    let kind = input
+        .auth_kind
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| cat.map(|c| c.auth_kind.to_string()))
+        .unwrap_or_else(|| "api_key".into());
+    let opts_json = input
+        .extra_options
+        .as_ref()
+        .and_then(|v| serde_json::to_string(v).ok());
+
+    let res = ctx.runtime.store.upsert_provider_credential_with_options(
+        &input.provider_slug,
+        &disp,
+        &kind,
+        &input.base_url,
+        &input.default_model,
+        &input.api_key,
+        None,
+        None,
+        None,
+        opts_json.as_deref(),
+    );
+    Json(json!({ "ok": res.is_ok() }))
+}
+
+#[derive(Deserialize)]
+struct UpdateProviderOptionsInput {
+    provider_slug: String,
+    extra_options: Value,
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    default_model: Option<String>,
+}
+
+async fn api_update_provider_options(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<UpdateProviderOptionsInput>,
+) -> Json<Value> {
+    let opts_str = serde_json::to_string(&input.extra_options).unwrap_or_else(|_| "{}".into());
+    let res = ctx.runtime.store.update_provider_options(
+        &input.provider_slug,
+        &opts_str,
+        input.base_url.as_deref(),
+        input.default_model.as_deref(),
+    );
+    match res {
+        Ok(updated) => Json(json!({ "ok": true, "updated": updated })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
+struct FetchProviderModelsInput {
+    provider_slug: String,
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    api_key: Option<String>,
+}
+
+async fn api_fetch_provider_models(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<FetchProviderModelsInput>,
+) -> Json<Value> {
+    let saved = ctx
+        .runtime
+        .store
+        .decrypt_provider_full(&input.provider_slug)
+        .ok()
+        .flatten();
+    let cat = jcode_providers::find_catalog_entry(&input.provider_slug);
+
+    let base_url = input
+        .base_url
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| saved.as_ref().map(|a| a.base_url.clone()))
+        .or_else(|| cat.map(|c| c.default_base_url.to_string()))
+        .unwrap_or_else(|| "https://api.openai.com/v1".into());
+    let auth_kind = saved
+        .as_ref()
+        .map(|a| a.auth_kind.clone())
+        .or_else(|| cat.map(|c| c.auth_kind.to_string()))
+        .unwrap_or_else(|| "api_key".into());
+    let secret = input
+        .api_key
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| saved.as_ref().map(|a| a.access_secret.clone()))
+        .unwrap_or_default();
+    let acct = saved.as_ref().and_then(|a| a.account_id.as_deref());
+
+    match jcode_providers::fetch_live_provider_models(
+        &input.provider_slug,
+        &base_url,
+        &auth_kind,
+        &secret,
+        acct,
+    )
+    .await
+    {
+        Ok(catalog) => {
+            if saved.is_some() && !catalog.models.is_empty() {
+                let _ = ctx
+                    .runtime
+                    .store
+                    .save_discovered_models(&input.provider_slug, &catalog.models);
+            }
+            Json(json!({
+                "ok": true,
+                "count": catalog.models.len(),
+                "models": catalog.models,
+                "source": catalog.source,
+                "note": catalog.note,
+            }))
+        }
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+async fn api_transport_telemetry() -> Json<Value> {
+    Json(json!({
+        "ok": true,
+        "telemetry": jcode_providers::snapshot_transport_telemetry(),
+    }))
+}
+
+#[derive(Deserialize)]
+struct DisconnectProviderInput {
+    provider_slug: String,
+}
+
+async fn api_disconnect_provider(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<DisconnectProviderInput>,
+) -> Json<Value> {
+    let res = ctx.runtime.store.disconnect_provider(&input.provider_slug);
+    Json(json!({ "ok": res.is_ok() }))
+}
+
+#[derive(Deserialize)]
+struct TestProviderInput {
+    provider_slug: String,
+    model_override: Option<String>,
+}
+
+async fn api_test_provider(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<TestProviderInput>,
+) -> Json<Value> {
+    let Ok(Some(auth)) = ctx.runtime.store.decrypt_provider_full(&input.provider_slug) else {
+        return Json(json!({
+            "ok": false,
+            "error": format!("Provider '{}' not found in encrypted vault", input.provider_slug)
+        }));
+    };
+    let model = input
+        .model_override
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| auth.default_model.clone());
+    let store = ctx.runtime.store.clone();
+    let bus = ctx.runtime.event_bus.clone();
+    let t0 = Instant::now();
+
+    let ping_res = ctx
+        .laravel_app
+        .scope(async move || {
+            let target = build_provider_target_with_bus(store, &auth, &model, Some(bus));
+            ai::agent("Reply with the exact single word: READY")
+                .model(model.as_str())
+                .provider(target)
+                .max_tokens(32)
+                .prompt("Health ping from OmniRattle Studio.")
+                .await
+        })
+        .await;
+
+    match ping_res {
+        Ok(r) => Json(json!({
+            "ok": true,
+            "latency_ms": t0.elapsed().as_millis() as u64,
+            "model": r.model,
+            "reply": r.output.trim(),
+            "tokens": r.usage.total_tokens(),
+        })),
+        Err(e) => Json(json!({
+            "ok": false,
+            "latency_ms": t0.elapsed().as_millis() as u64,
+            "error": e.to_string(),
+        })),
+    }
+}
+
+async fn api_save_routing_policy(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(policy): Json<DynamicRoutingPolicy>,
+) -> Json<Value> {
+    let res = ctx.runtime.store.save_routing_policy(&policy);
+    Json(json!({ "ok": res.is_ok() }))
+}
+
+// ==================== Compute Fabric (Local GPU, SSH Rattle Nodes, Live Colab Status) ====================
+
+async fn api_local_hardware(State(ctx): State<Arc<GatewaySharedContext>>) -> Json<Value> {
+    let c3d = Cartridge3dStudio::new(&ctx.runtime.vendor_bob_dir);
+    let devices = c3d.query_local_devices().await.unwrap_or_default();
+    let ff = tokio::process::Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .await
+        .ok()
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .next()
+                .unwrap_or("")
+                .to_string()
+        })
+        .unwrap_or_default();
+    Json(json!({
+        "ok": true,
+        "bob_gpu_devices": devices,
+        "ffmpeg_version": ff,
+    }))
+}
+
+#[derive(Deserialize)]
+struct AddSshNodeInput {
+    node_name: String,
+    ssh_host: String,
+    ssh_port: u16,
+    ssh_username: String,
+    remote_workspace_dir: String,
+}
+
+async fn api_add_ssh_node(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<AddSshNodeInput>,
+) -> Json<Value> {
+    let res = ctx.runtime.store.add_ssh_compute_node(
+        &input.node_name,
+        &input.ssh_host,
+        input.ssh_port,
+        &input.ssh_username,
+        &input.remote_workspace_dir,
+    );
+    Json(json!({ "ok": res.is_ok() }))
+}
+
+#[derive(Deserialize)]
+struct DeleteSshNodeInput {
+    id: i64,
+}
+
+async fn api_delete_ssh_node(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<DeleteSshNodeInput>,
+) -> Json<Value> {
+    let res = ctx.runtime.store.delete_compute_node(input.id);
+    Json(json!({ "ok": res.is_ok() }))
+}
+
+#[derive(Deserialize)]
+struct TestSshNodeInput {
+    ssh_host: String,
+    ssh_port: u16,
+    ssh_username: String,
+}
+
+async fn api_test_ssh_node(Json(input): Json<TestSshNodeInput>) -> Json<Value> {
+    let t0 = Instant::now();
+    let out = tokio::time::timeout(
+        Duration::from_secs(6),
+        tokio::process::Command::new("ssh")
+            .arg("-o")
+            .arg("BatchMode=yes")
+            .arg("-o")
+            .arg("ConnectTimeout=4")
+            .arg("-o")
+            .arg("StrictHostKeyChecking=accept-new")
+            .arg("-p")
+            .arg(input.ssh_port.to_string())
+            .arg(format!("{}@{}", input.ssh_username, input.ssh_host))
+            .arg("uname -srm && (bazel --version || echo 'bazel:not_installed')")
+            .output(),
+    )
+    .await;
+
+    match out {
+        Ok(Ok(o)) if o.status.success() => Json(json!({
+            "ok": true,
+            "latency_ms": t0.elapsed().as_millis() as u64,
+            "probe_output": String::from_utf8_lossy(&o.stdout).trim(),
+        })),
+        Ok(Ok(o)) => Json(json!({
+            "ok": false,
+            "latency_ms": t0.elapsed().as_millis() as u64,
+            "error": String::from_utf8_lossy(&o.stderr).trim(),
+        })),
+        Ok(Err(e)) => Json(json!({ "ok": false, "error": format!("SSH spawn error: {e}") })),
+        Err(_) => Json(json!({ "ok": false, "error": "SSH probe timed out after 6s" })),
+    }
+}
+
+async fn api_fastcolab_status(State(ctx): State<Arc<GatewaySharedContext>>) -> Json<Value> {
+    let status = fastcolab_bridge::inspect_fastcolab_status(&ctx.runtime.workspace_root).await;
+    Json(json!({ "ok": true, "status": status }))
+}
+
+async fn api_fastcolab_auth_start(State(ctx): State<Arc<GatewaySharedContext>>) -> Json<Value> {
+    match fastcolab_bridge::start_fastcolab_web_oauth(
+        ctx.pending_colab_oauth.clone(),
+        ctx.runtime.event_bus.clone(),
+    )
+    .await
+    {
+        Ok(v) => Json(v),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
+struct FastColabAuthCompleteInput {
+    callback_url_or_code: String,
+}
+
+async fn api_fastcolab_auth_complete(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<FastColabAuthCompleteInput>,
+) -> Json<Value> {
+    match fastcolab_bridge::complete_fastcolab_web_oauth(
+        &ctx.pending_colab_oauth,
+        &input.callback_url_or_code,
+    )
+    .await
+    {
+        Ok(email) => {
+            let status =
+                fastcolab_bridge::inspect_fastcolab_status(&ctx.runtime.workspace_root).await;
+            Json(json!({
+                "ok": true,
+                "account_email": email,
+                "status": status,
+            }))
+        }
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
+struct FastColabSyncInput {
+    #[serde(default)]
+    online_sync: bool,
+}
+
+async fn api_fastcolab_sync(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<FastColabSyncInput>,
+) -> Json<Value> {
+    match fastcolab_bridge::run_fastcolab_sync_or_probe(
+        &ctx.runtime.workspace_root,
+        input.online_sync,
+    )
+    .await
+    {
+        Ok(v) => Json(v),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+async fn api_colab_status() -> Json<Value> {
+    let colab_exe = fastcolab_bridge::resolve_upstream_colab_binary();
+    let colab_py = fastcolab_bridge::resolve_colab_cli_python();
+
+    // 1. Prefer direct structured SDK query via google-colab-cli 0.8.1 Python environment
+    if let Some(ref py_path) = colab_py {
+        let probe_py = concat!(
+            "import json\n",
+            "from colab_cli.common import state\n",
+            "from colab_cli.client import AssignmentVariant\n",
+            "info = state.client.get_consumption_user_info()\n",
+            "assigns = state.client.list_assignments()\n",
+            "gpu_cnt = sum(1 for a in assigns if getattr(a, 'variant', None) == AssignmentVariant.GPU)\n",
+            "cpu_cnt = len(assigns) - gpu_cnt\n",
+            "print(json.dumps({\n",
+            "  'paid_cu_balance': round(float(info.paid_compute_units_balance), 2),\n",
+            "  'burn_rate_hourly': round(float(info.consumption_rate_hourly), 2),\n",
+            "  'active_assignments': int(info.assignments_count),\n",
+            "  'active_gpu_sessions': gpu_cnt,\n",
+            "  'protected_cpu_sessions': cpu_cnt,\n",
+            "}))\n"
+        );
+        if let Ok(Ok(o)) = tokio::time::timeout(
+            Duration::from_secs(12),
+            tokio::process::Command::new(py_path)
+                .arg("-c")
+                .arg(probe_py)
+                .output(),
+        )
+        .await
+        {
+            if o.status.success() {
+                let txt = String::from_utf8_lossy(&o.stdout);
+                if let Ok(v) = serde_json::from_str::<Value>(txt.lines().last().unwrap_or("{}")) {
+                    return Json(json!({
+                        "ok": true,
+                        "cli_available": true,
+                        "paid_cu_balance": v["paid_cu_balance"],
+                        "burn_rate_hourly": v["burn_rate_hourly"],
+                        "active_assignments": v["active_assignments"],
+                        "active_gpu_sessions": v["active_gpu_sessions"],
+                        "protected_cpu_sessions": v["protected_cpu_sessions"],
+                    }));
+                }
+            }
+        }
+    }
+
+    // 2. Fallback: parse `colab usage` plain text output (NO `--json` flag in google-colab-cli 0.8.1!)
+    let Some(colab_exe) = colab_exe else {
+        return Json(json!({
+            "ok": true,
+            "cli_available": false,
+            "note": "google-colab-cli not installed on this host; dry-run bundle packager active."
+        }));
+    };
+    let usage = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::process::Command::new(&colab_exe)
+            .arg("usage")
+            .output(),
+    )
+    .await;
+    match usage {
+        Ok(Ok(o)) if o.status.success() => {
+            let txt = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            let mut balance: Option<f64> = None;
+            let mut rate: Option<f64> = None;
+            let mut active: Option<i64> = None;
+            for line in txt.lines() {
+                let l = line.trim();
+                if let Some(rest) = l.strip_prefix("Current balance:") {
+                    balance = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|n| n.parse::<f64>().ok());
+                } else if let Some(rest) = l.strip_prefix("Usage rate:") {
+                    rate = rest
+                        .trim()
+                        .trim_end_matches("/hr")
+                        .parse::<f64>()
+                        .ok();
+                } else if let Some(rest) = l.strip_prefix("Active assignments:") {
+                    active = rest.trim().parse::<i64>().ok();
+                }
+            }
+            Json(json!({
+                "ok": true,
+                "cli_available": true,
+                "paid_cu_balance": balance,
+                "burn_rate_hourly": rate,
+                "active_assignments": active,
+                "raw_text": txt,
+            }))
+        }
+        Ok(Ok(o)) => Json(json!({
+            "ok": false,
+            "cli_available": true,
+            "error": String::from_utf8_lossy(&o.stderr).trim(),
+        })),
+        _ => Json(json!({
+            "ok": false,
+            "cli_available": true,
+            "error": "colab usage query timed out"
+        })),
+    }
+}
+
+async fn api_colab_emergency_release() -> Json<Value> {
+    // Strictly releases ONLY `AssignmentVariant.GPU` sessions using official `colab_cli 0.8.1` API,
+    // NEVER touching `AssignmentVariant.DEFAULT` resident CPU watchdogs!
+    let Some(colab_py) = fastcolab_bridge::resolve_colab_cli_python() else {
+        return Json(json!({
+            "ok": false,
+            "error": "google-colab-cli python environment not found on this host"
+        }));
+    };
+    let script = concat!(
+        "import json\n",
+        "from colab_cli.common import state\n",
+        "from colab_cli.client import AssignmentVariant\n",
+        "released = []\n",
+        "protected_cpu = 0\n",
+        "for a in state.client.list_assignments():\n",
+        "    if getattr(a, 'variant', None) == AssignmentVariant.GPU:\n",
+        "        state.client.unassign(a.endpoint)\n",
+        "        released.append(a.endpoint)\n",
+        "    else:\n",
+        "        protected_cpu += 1\n",
+        "info = state.client.get_consumption_user_info()\n",
+        "print(json.dumps({\n",
+        "    'released_gpu_endpoints': released,\n",
+        "    'protected_cpu_preserved': protected_cpu,\n",
+        "    'paid_cu_balance': round(float(info.paid_compute_units_balance), 2),\n",
+        "    'burn_rate_hourly': round(float(info.consumption_rate_hourly), 2),\n",
+        "}))\n"
+    );
+    let out = tokio::time::timeout(
+        Duration::from_secs(15),
+        tokio::process::Command::new(&colab_py)
+            .arg("-c")
+            .arg(script)
+            .output(),
+    )
+    .await;
+
+    match out {
+        Ok(Ok(o)) if o.status.success() => {
+            let txt = String::from_utf8_lossy(&o.stdout);
+            let parsed: Value = serde_json::from_str(txt.lines().last().unwrap_or("{}"))
+                .unwrap_or_else(|_| json!({}));
+            Json(json!({ "ok": true, "result": parsed }))
+        }
+        Ok(Ok(o)) => Json(json!({
+            "ok": false,
+            "error": String::from_utf8_lossy(&o.stderr).trim(),
+        })),
+        _ => Json(json!({ "ok": false, "error": "Emergency GPU release timed out" })),
+    }
+}
+
+#[derive(Deserialize)]
+struct ColabApproveInput {
+    job_id: String,
+    approved: bool,
+}
+
+async fn api_colab_approve(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<ColabApproveInput>,
+) -> Json<Value> {
+    let live_colab = std::env::var("OMNIRATTLE_LIVE_COLAB")
+        .map(|v| v == "1")
+        .unwrap_or(false);
+    let msg =
+        process_colab_approval_decision(&ctx.runtime, &input.job_id, input.approved, !live_colab)
+            .await
+            .unwrap_or_else(|e| format!("审批执行错误: {e}"));
+    let colab_jobs = ctx.runtime.store.list_colab_jobs().unwrap_or_default();
+    Json(json!({ "ok": true, "message": msg, "colab_jobs": colab_jobs }))
+}
+
+// ==================== Comprehensive Production Integration Test Suite ====================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use omnirattle_cartridge_spi::CapabilityTag;
+
+    #[tokio::test]
+    async fn full_stack_streaming_agent_js_ptc_resume_approval_compaction_and_multidomain_e2e() {
+        let tmp_root =
+            std::env::temp_dir().join(format!("omnirattle_v3_prod_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(tmp_root.join("vendor")).unwrap();
+
+        let real_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let mut ctx = Arc::try_unwrap(build_shared_context(tmp_root.clone()).unwrap())
+            .ok()
+            .unwrap();
+        let mut rt = Arc::try_unwrap(ctx.runtime).ok().unwrap();
+        rt.workspace_root = real_root.clone();
+        rt.vendor_bob_dir = real_root.join("vendor").join("bob");
+        rt.colab_dispatcher_py = real_root
+            .join("cartridges")
+            .join("cartridge-3d-studio")
+            .join("colab-optix-worker")
+            .join("colab_gpu_dispatcher.py");
+        let mut reg = CartridgeRegistry::new();
+        reg.register(Arc::new(Cartridge3dStudio::new(&rt.vendor_bob_dir)));
+        reg.register(Arc::new(CartridgePcbEda));
+        reg.register(Arc::new(CartridgeVibeBlood));
+        rt.registry = Arc::new(reg);
+        ctx.runtime = Arc::new(rt);
+        let ctx = Arc::new(ctx);
+
+        // 1. Verify zero-key SetupRequired behavior (NO fake keyword LLM replies!)
+        let app_c0 = ctx.laravel_app.clone();
+        let app_c0_in = ctx.laravel_app.clone();
+        let rt_c0 = ctx.runtime.clone();
+        let unauthed_turn = app_c0
+            .scope(async move || {
+                agents::execute_orchestrated_turn(
+                    app_c0_in,
+                    rt_c0,
+                    1,
+                    "3d-studio",
+                    "Design a ceramic vase",
+                    "b = box(0.1,0.1,0.1)",
+                )
+                .await
+            })
+            .await
+            .unwrap();
+        assert!(unauthed_turn.setup_required);
+
+        // 2. Verify AES-256-GCM Vault, Dynamic 3D Aesthetic Protection Lock, and 26-tool catalog
+        assert_eq!(ctx.runtime.deferred_tools.tool_count(), 26);
+        let mut policy = ctx.runtime.store.get_routing_policy(1).unwrap();
+        policy.aesthetic_protection_lock = true;
+        policy.matrix.aesthetic_sculptor.model_id = "deepseek-chat".into();
+        let (resolved, upgraded) = policy
+            .resolve_binding_for_role("aesthetic_sculptor", &[CapabilityTag::SpatialAesthetics]);
+        assert!(upgraded);
+        assert_eq!(resolved.model_id, "gpt-6.3-astra");
+
+        // 3. Test REAL isolated ES2024 `async/await` JavaScript PTC Sandbox (`ptc_js.rs`)
+        // executing parametric Bob variant sweeps, evaluating watertightness, and writing to Constraint Ledger!
+        let js_host = ptc_js::PtcJsHostContext {
+            space_id: 1,
+            cartridge_id: "3d-studio",
+            store: &ctx.runtime.store,
+            registry: &ctx.runtime.registry,
+            deferred_tools: &ctx.runtime.deferred_tools,
+            arena: &ctx.runtime.arena,
+            vendor_bob_dir: &ctx.runtime.vendor_bob_dir,
+            artifacts_dir: &ctx.runtime.artifacts_dir,
+        };
+        let js_program = r#"
+            const gearRes = await tools.invoke("bob_involute_gear_pair", {
+                module_m: "0.004m",
+                teeth_a: "16",
+                teeth_b: "24",
+                thickness_m: 0.014
+            });
+            const sceneScript = gearRes.generated_pipe_snippet + "\nworld(physical=2, sun=(-0.5,-0.9,0.5))";
+            const evalRes = await bob.eval(sceneScript, { preview: true, commit: true });
+            await ledger.addConstraint("geometry_tol", `Verified gear center distance=${gearRes.pitch_center_distance_m}m`);
+            console.log("PTC gear eval WT=", evalRes.watertight_ok);
+            return {
+                ok: evalRes.ok && evalRes.watertight_ok,
+                dist: gearRes.pitch_center_distance_m,
+                phi: evalRes.phi_total
+            };
+        "#;
+        let ptc_rep = ptc_js::run_ptc_javascript_sandbox(&js_host, js_program)
+            .await
+            .expect("ES2024 JS PTC executes cleanly");
+        assert!(ptc_rep.ok, "PTC error: {:?}", ptc_rep.error);
+        assert!(ptc_rep.return_value["ok"].as_bool().unwrap_or(false));
+        assert!(ptc_rep.bridge_calls_count >= 3);
+
+        // 4. Test PCB Euclidean DRC & Blood Verifiable Cartridges + Mini-App Instantiation
+        let (_ma, pcb_rendered) = ctx
+            .runtime
+            .store
+            .instantiate_mini_app("usbc-buck-pcb", &json!({ "power_trace_mm": 0.7 }))
+            .unwrap();
+        let pcb_diff = ctx
+            .runtime
+            .registry
+            .get("pcb-eda")
+            .unwrap()
+            .evaluate_and_score_potential(1, &pcb_rendered, true, &ctx.runtime.artifacts_dir)
+            .await
+            .unwrap();
+        assert!(pcb_diff.ok);
+        assert_eq!(pcb_diff.potential.leaky_or_unrouted_count, 0);
+        assert!(ctx.runtime.artifacts_dir.join("space_1_pcb.svg").exists());
+
+        // 5. Test Full Streaming `DirectorBunnyAgent` Loop + High-Stakes Pause + `resume_paused_tool_approval`!
+        ctx.runtime
+            .store
+            .upsert_provider_credential(
+                "openai",
+                "OpenAI Responses",
+                "api_key",
+                "https://api.openai.com/v1",
+                "gpt-6.3-astra",
+                "fake_key_for_laravel_stream_script",
+                None,
+            )
+            .unwrap();
+
+        let mut sse_rx = ctx.runtime.event_bus.subscribe();
+
+        let app1 = ctx.laravel_app.clone();
+        let app1_in = ctx.laravel_app.clone();
+        let rt1 = ctx.runtime.clone();
+        let paused_outcome = app1
+            .scope(async move || {
+                let _fake = laravel::ai::fake()
+                    .script::<agents::DirectorBunnyAgent>([
+                        laravel::ai::Reply::call(
+                            "tool_search",
+                            json!({ "query": "四视图 contact_sheet" }),
+                        ),
+                        laravel::ai::Reply::call(
+                            "evaluate_workspace_script",
+                            json!({
+                                "script": "orb = sphere(0.09, at=(0,0,0.09)) | mat(\"ceramic\", color=\"#7ba4d0\")\nfloor = box(0.6,0.6,0.02, z0=-0.02) | mat(\"walnut\")\nworld(physical=2, sun=(-0.5,-1,0.4))",
+                                "render_preview": true
+                            }),
+                        ),
+                        laravel::ai::Reply::call(
+                            "dispatch_colab_master_render",
+                            json!({ "tier": "G4", "estimated_cu": 5.2 }),
+                        ),
+                    ])
+                    .prevent_stray_prompts();
+
+                execute_streaming_agent_turn(
+                    app1_in,
+                    rt1,
+                    1,
+                    None,
+                    "3d-studio",
+                    "Sculpt a ceramic orb on walnut floor and dispatch Colab G4 master render",
+                    "orb = sphere(0.05)",
+                    Some("orb"),
+                )
+                .await
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(paused_outcome.pending_approvals.len(), 1);
+        let pending_call_id = paused_outcome.pending_approvals[0].id.clone();
+        let conv_id = paused_outcome.conversation_id.clone();
+
+        // Confirm real-time SSE events were emitted onto `RuntimeEventBus`!
+        let mut saw_scene_update = false;
+        let mut saw_approval_pause = false;
+        while let Ok(ev) = sse_rx.try_recv() {
+            match ev {
+                StudioSseEvent::SceneArtifactUpdated { watertight_ok, .. } => {
+                    assert!(watertight_ok);
+                    saw_scene_update = true;
+                }
+                StudioSseEvent::ApprovalPaused { .. } => {
+                    saw_approval_pause = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_scene_update);
+        assert!(saw_approval_pause);
+
+        // Now RESUME the paused conversation via `resume_paused_tool_approval` (`Approve` -> stages real Linux Bob G4 bundle!)
+        let app2 = ctx.laravel_app.clone();
+        let app2_in = ctx.laravel_app.clone();
+        let rt2 = ctx.runtime.clone();
+        let cid_cl = conv_id.clone();
+        let resumed_outcome = app2
+            .scope(async move || {
+                let _fake = laravel::ai::fake()
+                    .script::<agents::DirectorBunnyAgent>([laravel::ai::Reply::text(
+                        "Colab G4 零挂载渲染包已获批并校验投递完毕，水密状态 WT=ok。",
+                    )])
+                    .prevent_stray_prompts();
+
+                resume_paused_tool_approval(
+                    app2_in,
+                    rt2,
+                    &cid_cl,
+                    &pending_call_id,
+                    "approve",
+                    None,
+                    None,
+                )
+                .await
+            })
+            .await
+            .unwrap();
+
+        assert!(resumed_outcome.reply.contains("WT=ok"));
+        assert!(resumed_outcome.pending_approvals.is_empty());
+
+        // 6. Test 0.6 L_max Segment Compaction + `retrieve_archived_transcripts`
+        for idx in 0..8 {
+            ctx.runtime
+                .store
+                .append_studio_message(
+                    &conv_id,
+                    1,
+                    "user",
+                    "User",
+                    "",
+                    "",
+                    "",
+                    &format!("Historical gear iteration #{idx} with titanium bezel_tolerance=0.02mm"),
+                    &json!([]),
+                    &json!([]),
+                    None,
+                    &json!([]),
+                    0.0,
+                    &json!({}),
+                )
+                .unwrap();
+        }
+        let seg = ctx
+            .runtime
+            .store
+            .compact_conversation_history(1, &conv_id, 3, None)
+            .unwrap()
+            .expect("compaction archives older messages");
+        let retrieved = ctx
+            .runtime
+            .store
+            .retrieve_archived_transcripts(1, "bezel_tolerance", 3)
+            .unwrap();
+        assert!(!retrieved.is_empty());
+        assert_eq!(retrieved[0].segment_id, seg.segment_id);
+    }
+}

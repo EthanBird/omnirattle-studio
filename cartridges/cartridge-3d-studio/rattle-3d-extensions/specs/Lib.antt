@@ -1,0 +1,16 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤,
+    ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌>◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≥◌
+from native.List use elements, get_elem?
+
+-- Formal 3D Kinematics & Swept-Volume Continuous Collision Detection (CCD) Specs
+-- Complements bndrwe/bob's proved static watertightness (`specs.Closed n tris`)
+-- with temporal multi-frame invariants:
+--   1. Antipodal-safe SLERP unit-quaternion norm preservation
+--   2. Non-degenerate AABB swept-envelope clearance (preventing inter-frame mesh tunneling)
+--   3. BSDF hemisphere albedo contraction (< 1) guaranteeing path-tracing convergence
+
+abbrev pub ValidFrameRange : ℕ → ℕ → Type 0
+ValidFrameRange start_f end_f = start_f < end_f

@@ -1,0 +1,104 @@
+#![targets("x86_64-linux")]
+
+//! OmniRattle Universal Orthogonal-Subdomain Arena & Scene-Shifting Coordinator.
+//!
+//! Generalizes `jcode`'s low-memory daemon file-shifting detection into a formally verified,
+//! domain-agnostic 3-subdomain concurrency protocol:
+//!   - Subdomain 0: Structural Topology (3D Solid/Mesh | PCB Netlist | Blood Type/Service Spec)
+//!   - Subdomain 1: Spatiotemporal Motion/Routing (3D Keyframe/Rig | PCB Trace | Blood Implementation)
+//!   - Subdomain 2: Surface/Rule Attributes (3D BSDF/Light | PCB DRC Constraints | Blood Mock Providers)
+
+ghost { from native.List use get_elem? as item_at };
+
+pub const WIRE_MAGIC: u32 = 0x5254_3344;
+
+#[derive(Copy, Clone)]
+pub struct SubdomainEpochs {
+    pub topo_epoch: u64,
+    pub track_epoch: u64,
+    pub mat_epoch: u64,
+}
+
+#[derive(Copy, Clone)]
+pub enum CommitOutcome {
+    Committed(SubdomainEpochs),
+    ShiftedRequiresReconcile {
+        current: SubdomainEpochs,
+        conflicting_domain: u8,
+    },
+}
+
+/// Evaluates whether a worker operating on `domain` (0, 1, or 2) against `base` snapshot
+/// can safely commit onto `current` without clobbering concurrent agent mutations,
+/// and monotonically advances the target subdomain epoch on success.
+#[total]
+pub fn try_commit_subdomain(
+    domain: u8,
+    base: SubdomainEpochs,
+    current: SubdomainEpochs,
+) -> CommitOutcome
+    requires {
+        domain <= 2 &&
+        current.topo_epoch < u64::MAX &&
+        current.track_epoch < u64::MAX &&
+        current.mat_epoch < u64::MAX
+    }
+{
+    if domain == 0 {
+        if base.topo_epoch == current.topo_epoch {
+            CommitOutcome::Committed(SubdomainEpochs {
+                topo_epoch: current.topo_epoch + 1,
+                track_epoch: current.track_epoch,
+                mat_epoch: current.mat_epoch,
+            })
+        } else {
+            CommitOutcome::ShiftedRequiresReconcile {
+                current,
+                conflicting_domain: 0,
+            }
+        }
+    } else if domain == 1 {
+        // Motion / Routing depends on both current track epoch and structural bounding boxes (topo_epoch)
+        if base.track_epoch == current.track_epoch && base.topo_epoch == current.topo_epoch {
+            CommitOutcome::Committed(SubdomainEpochs {
+                topo_epoch: current.topo_epoch,
+                track_epoch: current.track_epoch + 1,
+                mat_epoch: current.mat_epoch,
+            })
+        } else if base.topo_epoch != current.topo_epoch {
+            CommitOutcome::ShiftedRequiresReconcile {
+                current,
+                conflicting_domain: 0,
+            }
+        } else {
+            CommitOutcome::ShiftedRequiresReconcile {
+                current,
+                conflicting_domain: 1,
+            }
+        }
+    } else {
+        // Pure Material / Optical / Mock-Provider update is orthogonal to track motion
+        if base.mat_epoch == current.mat_epoch {
+            CommitOutcome::Committed(SubdomainEpochs {
+                topo_epoch: current.topo_epoch,
+                track_epoch: current.track_epoch,
+                mat_epoch: current.mat_epoch + 1,
+            })
+        } else {
+            CommitOutcome::ShiftedRequiresReconcile {
+                current,
+                conflicting_domain: 2,
+            }
+        }
+    }
+}
+
+/// Zero-bounds-check verified lookup of a workspace arena slot inside the shared daemon table.
+#[total]
+pub fn arena_slot_at<'a>(slots: &'a [SubdomainEpochs], idx: usize) -> &'a SubdomainEpochs
+    requires {
+        idx < length slots.now
+    }
+{
+    &slots[idx]
+}

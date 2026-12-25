@@ -1,0 +1,12 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+package(default_visibility = ["//visibility:public"])
+
+rattle_library(
+    name = "rattle_3d_ext",
+    srcs = [
+        "src/kinematics.rt",
+        "src/swept_ccd.rt",
+    ],
+    deps = ["@rattle//library/std"],
+)
