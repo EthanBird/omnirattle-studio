@@ -47,6 +47,17 @@ export interface AnimationTrack {
   keyframes: KeyframePoint[];
 }
 
+export interface ChoreographyMetadata {
+  frames: number;
+  fps: number;
+  duration_sec: number;
+  keyframe_times_sec: number[];
+  clip_names: string[];
+  uses_skeleton_rig: boolean;
+  uses_jiggle_physics: boolean;
+  uses_camera_motion: boolean;
+}
+
 export interface SpaceView {
   space_id: number;
   slug: string;
@@ -65,6 +76,8 @@ export interface SpaceView {
   glb_url: string | null;
   preview_url: string | null;
   contact_sheet_url: string | null;
+  filmstrip_url?: string | null;
+  choreography?: ChoreographyMetadata | null;
   anim_mp4_url: string | null;
   anim_gif_url: string | null;
   pcb_svg_url: string | null;
@@ -125,6 +138,97 @@ export interface VerifierGateReport {
   failed_criteria: string[];
 }
 
+export type TurnTimelineSegment =
+  | {
+      kind: "thinking";
+      segment_id: string;
+      step_index: number;
+      text: string;
+      finished: boolean;
+    }
+  | {
+      kind: "tool";
+      id: string;
+      name: string;
+      arguments: any;
+      status: string;
+      progress?: string;
+      output_preview?: string;
+    };
+
+export type RunStatePhase =
+  | "queued"
+  | "planning"
+  | "reasoning"
+  | "executing_tools"
+  | "delegating_subagents"
+  | "verifying"
+  | "self_healing"
+  | "awaiting_approval"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export interface LiveRunSnapshot {
+  run_id: string;
+  space_id: number;
+  conversation_id: string;
+  phase: RunStatePhase;
+  phase_label: string;
+  phase_detail: string;
+  step_index: number;
+  model_used: string;
+  regime_used: string;
+  started_at_ms: number;
+  last_activity_ms: number;
+  last_heartbeat_ms: number;
+  elapsed_ms: number;
+  heartbeat_seq: number;
+  segments: TurnTimelineSegment[];
+  live_text: string;
+}
+
+export interface SkillSummary {
+  slug: string;
+  title: string;
+  description: string;
+  category: string;
+  tags: string[];
+  version: string;
+  source_kind: string;
+  source_url?: string | null;
+  enabled: boolean;
+}
+
+export interface PluginManifest {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  author: string;
+  category: string;
+  source_url?: string | null;
+  enabled: boolean;
+  tools: {
+    name: string;
+    description: string;
+    parameters_schema: any;
+  }[];
+  bundled_skills: string[];
+}
+
+export interface FeaturedCatalogPlugin {
+  id: string;
+  name: string;
+  version: string;
+  category: string;
+  author: string;
+  description: string;
+  tool_names: string[];
+  skill_slugs: string[];
+  installed: boolean;
+}
+
 export interface StudioMessageRecord {
   id: number;
   conversation_id: string;
@@ -137,6 +241,7 @@ export interface StudioMessageRecord {
   content_text: string;
   tool_calls: ToolCallTrace[];
   subagent_runs: any[];
+  timeline_segments?: TurnTimelineSegment[];
   verifier_report?: VerifierGateReport | null;
   pending_approvals: PendingApprovalItem[];
   step_reward: number;

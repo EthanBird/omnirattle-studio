@@ -5,6 +5,7 @@ import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
 import {
   Camera,
+  Clapperboard,
   Eye,
   Film,
   Grid3x3,
@@ -19,7 +20,7 @@ import {
   Target,
   X,
 } from "lucide-react";
-import { BobPartReport } from "../types";
+import { BobPartReport, ChoreographyMetadata } from "../types";
 import { resolveArtifactUrl } from "../api/client";
 
 export type StudioLightingPreset = "studio" | "warm_morning" | "cad_neutral";
@@ -29,6 +30,9 @@ export interface ThreeViewportProps {
   glbUrl: string | null;
   previewImageUrl: string | null;
   contactSheetUrl: string | null;
+  filmstripUrl?: string | null;
+  choreography?: ChoreographyMetadata | null;
+  scriptDraft?: string;
   animMp4Url: string | null;
   animGifUrl: string | null;
   parts: BobPartReport[];
@@ -36,14 +40,42 @@ export interface ThreeViewportProps {
   warningCount: number;
   frame: number;
   totalFrames: number;
+  playbackSpeed?: number;
   isPlaying: boolean;
   selectedPartName: string | null;
   onTogglePlay: () => void;
   onScrubFrame: (frame: number) => void;
+  onChangePlaybackSpeed?: (speed: number) => void;
   onLockHumanAnchor: () => void;
   onSelectPart: (partName: string | null) => void;
+  onRequestFilmstrip?: () => void;
   onRequestLocalVideo: () => void;
   busyMedia: boolean;
+}
+
+/** Live client-side extractor for `keys(t, [(0.0, ...), (0.45, ...)])` timestamps so timeline beats update as you type. */
+function extractLiveKeyframeSeconds(script?: string, fallback?: number[]): number[] {
+  if (!script) return fallback || [];
+  const out: number[] = [];
+  const parts = script.split("keys(").slice(1);
+  for (const seg of parts) {
+    const b0 = seg.indexOf("[");
+    const b1 = b0 >= 0 ? seg.indexOf("]", b0) : -1;
+    if (b0 >= 0 && b1 > b0) {
+      const body = seg.slice(b0 + 1, b1);
+      const tuples = body.split("(").slice(1);
+      for (const tup of tuples) {
+        const first = tup.split(/[,\)]/)[0]?.trim();
+        const val = Number(first);
+        if (!Number.isNaN(val) && val >= 0 && val <= 600) {
+          const r = Math.round(val * 1000) / 1000;
+          if (!out.some((x) => Math.abs(x - r) < 1e-3)) out.push(r);
+        }
+      }
+    }
+  }
+  if (out.length === 0 && fallback && fallback.length > 0) return fallback;
+  return out.sort((a, b) => a - b);
 }
 
 /** Converts linear RGB [0..1] from glTF `extras` into 0..255 sRGB byte. */
@@ -131,6 +163,9 @@ export const ThreeViewport: React.FC<ThreeViewportProps> = ({
   glbUrl,
   previewImageUrl,
   contactSheetUrl,
+  filmstripUrl,
+  choreography,
+  scriptDraft,
   animMp4Url,
   animGifUrl,
   parts,
@@ -138,12 +173,15 @@ export const ThreeViewport: React.FC<ThreeViewportProps> = ({
   warningCount,
   frame,
   totalFrames,
+  playbackSpeed = 1,
   isPlaying,
   selectedPartName,
   onTogglePlay,
   onScrubFrame,
+  onChangePlaybackSpeed,
   onLockHumanAnchor,
   onSelectPart,
+  onRequestFilmstrip,
   onRequestLocalVideo,
   busyMedia,
 }) => {
@@ -154,15 +192,20 @@ export const ThreeViewport: React.FC<ThreeViewportProps> = ({
   const overlayGroupRef = useRef<THREE.Group | null>(null);
   const selectionBoxRef = useRef<THREE.Box3Helper | null>(null);
   const mixerRef = useRef<THREE.AnimationMixer | null>(null);
+  const gltfClipsRef = useRef<THREE.AnimationClip[]>([]);
   const clipsDurationRef = useRef<number>(3.0);
+  const playbackSpeedRef = useRef<number>(playbackSpeed);
+  playbackSpeedRef.current = playbackSpeed;
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
   const controlsRef = useRef<OrbitControls | null>(null);
 
   const [lightingPreset, setLightingPreset] = useState<StudioLightingPreset>("studio");
   const [wireframeMode, setWireframeMode] = useState(false);
   const [showEnvelope, setShowEnvelope] = useState(false);
-  const [pipMode, setPipMode] = useState<"off" | "preview" | "contact" | "video">("preview");
+  const [pipMode, setPipMode] = useState<"off" | "preview" | "contact" | "filmstrip" | "video">("preview");
   const [pipExpanded, setPipExpanded] = useState(false);
+  const [availableClips, setAvailableClips] = useState<string[]>([]);
+  const [activeClipName, setActiveClipName] = useState<string>("__all__");
   const [meshStats, setMeshStats] = useState<{ meshes: number; triangles: number }>({
     meshes: 0,
     triangles: 0,
@@ -171,6 +214,7 @@ export const ThreeViewport: React.FC<ThreeViewportProps> = ({
   const resolvedGlb = resolveArtifactUrl(glbUrl);
   const resolvedPreview = resolveArtifactUrl(previewImageUrl);
   const resolvedContact = resolveArtifactUrl(contactSheetUrl);
+  const resolvedFilmstrip = resolveArtifactUrl(filmstripUrl);
   const resolvedMp4 = resolveArtifactUrl(animMp4Url);
   const resolvedGif = resolveArtifactUrl(animGifUrl);
 
@@ -182,6 +226,15 @@ export const ThreeViewport: React.FC<ThreeViewportProps> = ({
       if (resolvedMp4 || resolvedGif) setPipMode("video");
     }
   }, [resolvedMp4, resolvedGif]);
+
+  const prevFilmKeyRef = useRef<string>(resolvedFilmstrip || "");
+  useEffect(() => {
+    if (resolvedFilmstrip && resolvedFilmstrip !== prevFilmKeyRef.current) {
+      prevFilmKeyRef.current = resolvedFilmstrip;
+      setPipMode("filmstrip");
+      setPipExpanded(true);
+    }
+  }, [resolvedFilmstrip]);
 
   // Initialize Physically-Calibrated PBR Studio Scene (`PMREMGenerator` + `RoomEnvironment` + `AgXToneMapping`)
   useEffect(() => {
@@ -372,7 +425,7 @@ export const ThreeViewport: React.FC<ThreeViewportProps> = ({
     const renderLoop = () => {
       animFrameId = requestAnimationFrame(renderLoop);
       const dt = clock.getDelta();
-      if (mixerRef.current) mixerRef.current.update(dt);
+      if (mixerRef.current) mixerRef.current.update(dt * playbackSpeedRef.current);
       controls.update();
       renderer.render(scene, camera);
     };
@@ -632,6 +685,10 @@ export const ThreeViewport: React.FC<ThreeViewportProps> = ({
         }
 
         if (gltf.animations && gltf.animations.length > 0) {
+          gltfClipsRef.current = gltf.animations;
+          const names = gltf.animations.map((c, i) => c.name || `clip_${i + 1}`);
+          setAvailableClips(names);
+          setActiveClipName("__all__");
           const mixer = new THREE.AnimationMixer(root);
           let maxDur = 0.1;
           for (const clip of gltf.animations) {
@@ -641,6 +698,8 @@ export const ThreeViewport: React.FC<ThreeViewportProps> = ({
           clipsDurationRef.current = maxDur;
           mixerRef.current = mixer;
         } else {
+          gltfClipsRef.current = [];
+          setAvailableClips([]);
           mixerRef.current = null;
         }
       },
@@ -709,7 +768,36 @@ export const ThreeViewport: React.FC<ThreeViewportProps> = ({
       ) || null
     : null;
 
-  const hasAnyPipMedia = !!(resolvedPreview || resolvedContact || resolvedMp4 || resolvedGif);
+  useEffect(() => {
+    const mixer = mixerRef.current;
+    const clips = gltfClipsRef.current;
+    if (!mixer || clips.length === 0) return;
+    mixer.stopAllAction();
+    let maxDur = 0.1;
+    for (let i = 0; i < clips.length; i++) {
+      const c = clips[i];
+      const cname = c.name || `clip_${i + 1}`;
+      if (activeClipName === "__all__" || cname === activeClipName) {
+        maxDur = Math.max(maxDur, c.duration);
+        mixer.clipAction(c).reset().play();
+      }
+    }
+    clipsDurationRef.current = maxDur;
+  }, [activeClipName]);
+
+  const hasAnyPipMedia = !!(
+    resolvedPreview ||
+    resolvedContact ||
+    resolvedFilmstrip ||
+    resolvedMp4 ||
+    resolvedGif
+  );
+  const fpsEffective = choreography?.fps || 24;
+  const durationSec = Math.max(0.5, totalFrames / Math.max(1, fpsEffective));
+  const keyframeBeatsSec = extractLiveKeyframeSeconds(
+    scriptDraft,
+    choreography?.keyframe_times_sec
+  );
 
   return (
     <div style={{ position: "relative", width: "100%", height: "100%", overflow: "hidden" }}>
@@ -918,6 +1006,15 @@ export const ThreeViewport: React.FC<ThreeViewportProps> = ({
                   四视图
                 </button>
               )}
+              {resolvedFilmstrip && (
+                <button
+                  className={`icon-btn ${pipMode === "filmstrip" ? "active" : ""}`}
+                  style={{ height: 20, fontSize: 10.5, padding: "0 6px" }}
+                  onClick={() => setPipMode("filmstrip")}
+                >
+                  分镜
+                </button>
+              )}
               {(resolvedMp4 || resolvedGif) && (
                 <button
                   className={`icon-btn ${pipMode === "video" ? "active" : ""}`}
@@ -960,6 +1057,13 @@ export const ThreeViewport: React.FC<ThreeViewportProps> = ({
               style={{ width: "100%", display: "block", aspectRatio: "1 / 1", objectFit: "contain" }}
             />
           )}
+          {pipMode === "filmstrip" && resolvedFilmstrip && (
+            <img
+              src={resolvedFilmstrip}
+              alt="3D Animation Choreography Filmstrip"
+              style={{ width: "100%", display: "block", objectFit: "contain", background: "#0b0b0e" }}
+            />
+          )}
           {pipMode === "video" && resolvedMp4 && (
             <video
               key={resolvedMp4}
@@ -982,21 +1086,21 @@ export const ThreeViewport: React.FC<ThreeViewportProps> = ({
         </div>
       )}
 
-      {/* Sleek Floating Timeline Pill Bar at Bottom Center */}
+      {/* Sleek Choreography Timeline Bar with Keyframe Beat Markers, Clip Switcher, Speed & Filmstrip */}
       <div
         style={{
           position: "absolute",
           bottom: 12,
           left: 14,
           right: 14,
-          height: 38,
-          padding: "0 12px",
+          minHeight: 40,
+          padding: "4px 12px",
           borderRadius: 12,
           background: "var(--bg-elevated)",
           border: "1px solid var(--border-subtle)",
           display: "flex",
           alignItems: "center",
-          gap: 10,
+          gap: 8,
           boxShadow: "var(--shadow-composer)",
         }}
       >
@@ -1011,23 +1115,85 @@ export const ThreeViewport: React.FC<ThreeViewportProps> = ({
 
         <span
           className="mono tabular"
-          style={{ fontSize: 11, color: "var(--text-secondary)", minWidth: 62 }}
+          style={{ fontSize: 11, color: "var(--text-secondary)", minWidth: 82 }}
+          title={`帧率 ${fpsEffective} FPS · 时长 ${durationSec.toFixed(2)}s`}
         >
-          {frame}/{totalFrames}
+          {frame}/{totalFrames} · {((frame / Math.max(1, fpsEffective))).toFixed(1)}s
         </span>
 
-        <input
-          type="range"
-          min={0}
-          max={totalFrames}
-          value={frame}
-          onChange={(e) => onScrubFrame(Number(e.target.value))}
-          style={{ flex: 1, accentColor: "var(--text-primary)", cursor: "pointer" }}
-        />
+        {availableClips.length > 1 && (
+          <select
+            className="form-select"
+            style={{ height: 25, width: 92, padding: "0 6px", fontSize: 11 }}
+            value={activeClipName}
+            title="切换 glTF 骨骼动作片段 (clips)"
+            onChange={(e) => setActiveClipName(e.target.value)}
+          >
+            <option value="__all__">全部片段</option>
+            {availableClips.map((cn) => (
+              <option key={cn} value={cn}>
+                {cn}
+              </option>
+            ))}
+          </select>
+        )}
+
+        {/* Scrubber with Clickable Keyframe Beat Diamonds (`keys(t, [...])`) */}
+        <div style={{ position: "relative", flex: 1, display: "flex", alignItems: "center" }}>
+          <input
+            type="range"
+            min={0}
+            max={totalFrames}
+            value={frame}
+            onChange={(e) => onScrubFrame(Number(e.target.value))}
+            style={{ width: "100%", accentColor: "var(--text-primary)", cursor: "pointer" }}
+          />
+          {keyframeBeatsSec.map((ts, idx) => {
+            const pct = Math.max(0, Math.min(100, (ts / durationSec) * 100));
+            const kfFrame = Math.min(
+              totalFrames,
+              Math.max(0, Math.round((ts / durationSec) * totalFrames))
+            );
+            return (
+              <button
+                key={`${ts}_${idx}`}
+                onClick={() => onScrubFrame(kfFrame)}
+                title={`跳转至关键帧 t=${ts}s (第 ${kfFrame} 帧)`}
+                style={{
+                  position: "absolute",
+                  left: `calc(${pct}% - 4px)`,
+                  top: -3,
+                  width: 7,
+                  height: 7,
+                  padding: 0,
+                  border: "1px solid var(--bg-elevated)",
+                  background: "var(--accent-amber)",
+                  transform: "rotate(45deg)",
+                  cursor: "pointer",
+                  borderRadius: 1,
+                }}
+              />
+            );
+          })}
+        </div>
+
+        {onChangePlaybackSpeed && (
+          <button
+            className="icon-btn mono tabular"
+            style={{ height: 25, padding: "0 6px", fontSize: 10.5 }}
+            title="切换动画预览倍速"
+            onClick={() => {
+              const next = playbackSpeed === 1 ? 0.5 : playbackSpeed === 0.5 ? 2 : 1;
+              onChangePlaybackSpeed(next);
+            }}
+          >
+            {playbackSpeed}x
+          </button>
+        )}
 
         <button
           className="icon-btn"
-          style={{ height: 26, fontSize: 11.5 }}
+          style={{ height: 26, fontSize: 11.5, padding: "0 7px" }}
           title="锁定当前帧为抗压缩 HumanAnchor"
           onClick={onLockHumanAnchor}
         >
@@ -1035,10 +1201,23 @@ export const ThreeViewport: React.FC<ThreeViewportProps> = ({
           <span>锚点</span>
         </button>
 
+        {onRequestFilmstrip && (
+          <button
+            className="icon-btn"
+            disabled={busyMedia}
+            style={{ height: 26, fontSize: 11.5, padding: "0 7px" }}
+            title="渲染 6 帧 3x2 动画分镜条 (Filmstrip) 并执行连续运动碰撞审计"
+            onClick={onRequestFilmstrip}
+          >
+            <Clapperboard size={12.5} />
+            <span>分镜条</span>
+          </button>
+        )}
+
         <button
           className="icon-btn"
           disabled={busyMedia}
-          style={{ height: 26, fontSize: 11.5 }}
+          style={{ height: 26, fontSize: 11.5, padding: "0 7px" }}
           title="调用本机 RTX Bob-GPU + FFmpeg 渲染 MP4 动画"
           onClick={onRequestLocalVideo}
         >

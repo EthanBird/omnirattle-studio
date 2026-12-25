@@ -58,6 +58,10 @@ pub fn ensure_embedded_runtime_extracted(storage_dir: &Path) -> Result<PathBuf, 
 
     for (name, is_exec, bytes) in EMBEDDED_RUNTIME_FILES {
         let dest = runtime_dir.join(name);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed creating parent dir for '{name}': {e}"))?;
+        }
         let already_matches = fs::metadata(&dest)
             .map(|m| m.is_file() && m.len() == bytes.len() as u64)
             .unwrap_or(false);

@@ -30,7 +30,9 @@
 
 - **Default Instantiation (`3d-studio`)**: ~1 ms mathematical watertightness verification (`WT=ok`), volumetric CSG helper & Z-fighting detection, character rigging (`@rig` / `@anim` + multi-frame Swept-AABB CCD collision auditing), live `.glb` / `.stl` / `.obj` / `.3mf` CAD export, local `0-CU` CPU/GPU path-tracing, and zero-mount Google Colab cloud GPU master rendering (`L4` / `G4` 96GB Blackwell / `A100` 80GB / `H100` 80GB) accelerated by **[`EthanBird/fastcolab`](https://github.com/EthanBird/fastcolab)**.
 - **Pluggable `DomainCartridge` SPI**: Extensible without touching the core agent runtime — ships with active reference cartridges for **PCB EDA** (`pcb-eda`, DRC/ERC clearance verification & SVG layout) and **Blood Vibe Coding** (`vibe-blood`, inspired by `anomalyco/blood` property-tested rapid synthesis).
-- **Autonomous Subagent Orchestration (MiniMax Code & OpenAI Codex Style)**: The main coordinator (`DirectorBunnyAgent`) dynamically decides when to act directly versus spawning isolated specialist subagents (`spawn_subagent`, `spawn_parallel_subagents`, `send_subagent_input`, `wait_subagents`) with dedicated context windows, live SSE progress cards, and zero-trust 4-view verification.
+- **Autonomous Subagent Orchestration (MiniMax Code & OpenAI Codex Style)**: The main coordinator (`DirectorBunnyAgent`) dynamically decides when to act directly versus spawning isolated specialist subagents (`spawn_subagent`, `spawn_parallel_subagents`, `send_subagent_input`, `wait_subagents`) with dedicated context windows, live SSE progress cards, chronologically interleaved segmented thinking blocks, deterministic per-conversation run state machines (`2.5s` keep-alive heartbeats + F5/reconnect snapshot rehydration), and zero-trust 4-view verification.
+- **Live Internet Search, Docs Lookup & Built-in [`taehnkim/webxtract`](https://github.com/taehnkim/webxtract) ML Extractor**: First-class `web_search` (zero-key multi-source live search), `docs_lookup` (Context7 / `docs.rs` / GitHub official technical documentation), and `web_extract` powered by an embedded zero-dependency **`taehnkim/webxtract` v0.0.7** local GBDT ML DOM model (`~99 KB` gzipped, ~4 ms extraction into clean Markdown, code blocks, and equations).
+- **Extensible Skills (`SKILL.md`) & Hot-Pluggable GitHub Plugin System**: Built-in domain playbooks (`animation-choreography`, `pbr-lighting-materials`, `mechanical-cad-printing`, `web-research-workflow`) plus live GitHub repo / URL / 1-click catalog installation of custom Skills & executable Node/HTTP/Template Plugins (`plugin.json`).
 - **LAN-Ready Out of the Box**: Both the headless Rust API (`0.0.0.0:8787`) and standalone React Studio (`0.0.0.0:5173`) bind to all interfaces by default, with automatic browser `window.location.hostname` API discovery across LAN workstations, laptops, and tablets.
 
 ---
@@ -104,7 +106,12 @@ flowchart LR
   - Hierarchical project tree with multiple nested conversations per project, inline rename, project cloning, 2-step delete confirmation, and topbar breadcrumb switcher.
   - Backend `BLAKE3` script-hash evaluation cache + dedicated `GET /api/conversations/thread` (`~0.5 ms`) + frontend RAM cache & hover prefetching deliver `0 ms` zero-flicker conversation switching without reloading the 3D WebGL canvas.
 
-### 4. FastColab Native Rust Acceleration & Zero-Mount Cloud GPU Farm
+### 4. Live Web Intelligence (`webxtract`), 3D Choreography Filmstrips & Plugin Hub
+- **Web Intelligence Suite**: `web_search`, `docs_lookup`, and `web_extract` (embedding [`taehnkim/webxtract`](https://github.com/taehnkim/webxtract) v0.0.7) available to both `DirectorBunnyAgent` and every autonomous subagent.
+- **Multi-Act 3D Animation Choreography & Storyboard Filmstrip**: Multi-segment `keys(t, [...], ease="spring"|"bounce"|"smooth")`, spline `follow(path, u, bank=...)` camera/part blocking, `@rig` (`skeleton`, `cycle`, `clips`, IK `reach`, `jiggle`), clickable keyframe beat markers & clip switching in `ThreeViewport`, and `preview_animation_filmstrip` (`3×2` 6-frame storyboard PNG + multi-frame Swept-AABB collision audit).
+- **Deterministic Run State Machine & Keep-Alive**: `Queued -> Planning -> Reasoning <-> ExecutingTools / DelegatingSubagents -> Verifying -> Completed` with `2.5s` `RunHeartbeat` SSE ticks, non-blocking `async_dispatch`, spinning indicators on running conversation titles, chronologically segmented thought blocks across tool turns, and instant `F5`/reconnect rehydration.
+
+### 5. FastColab Native Rust Acceleration & Zero-Mount Cloud GPU Farm
 - Built-in [`EthanBird/fastcolab`](https://github.com/EthanBird/fastcolab) integration (~18 ms native Rust workspace sync & Web-triggered Google OAuth 2.0 PKCE login).
 - Structured Colab Compute Unit (CU) balance, hourly burn-rate telemetry, human-in-the-loop CU approval cards (`Agent::resume_approvals`), resident CPU watchdog protection (releases **only** `AssignmentVariant.GPU` sessions), and zero-`drive.mount()` `/dev/shm` execution across `L4`, `G4` (96GB), `A100` (80GB `HIGH_RAM`), and `H100` (80GB).
 
@@ -171,8 +178,9 @@ omnirattle-studio/
 ├── frontend/                      # Standalone React 19 + TypeScript + Three.js PBR Web Studio (Vite 6)
 ├── vendor/
 │   ├── bob/                       # Prebuilt cross-platform Rattle/Bob CPU & GPU binaries (Linux + Windows)
-│   └── fastcolab/                 # EthanBird/fastcolab native Rust Colab accelerator
-├── skills/                        # Embedded progressive domain reference skills (Rattle, AnTT, Bob)
+│   ├── fastcolab/                 # EthanBird/fastcolab native Rust Colab accelerator
+│   └── webxtract/                 # Embedded taehnkim/webxtract v0.0.7 zero-dependency ML DOM extractor
+├── skills/                        # Built-in SKILL.md playbooks (3D choreography, PBR lighting, CAD, web research)
 └── docs/assets/                   # Verified ray-traced & 4-view showcase renders
 ```
 

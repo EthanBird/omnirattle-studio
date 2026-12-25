@@ -11,7 +11,7 @@
 use crate::codex_provider::build_provider_target;
 use crate::ptc_js::{PtcJsHostContext, run_ptc_javascript_sandbox};
 use crate::routing::{DynamicRoutingPolicy, RoleBinding, is_certified_aesthetic_frontier_model};
-use crate::runtime_bus::{RuntimeEventBus, StudioSseEvent};
+use crate::runtime_bus::{RunStatePhase, RuntimeEventBus, StudioSseEvent, TurnTimelineSegment};
 use crate::store::{
     BunnyTaskRecord, ColabJobRecord, DecryptedProviderAuth, StudioStore,
 };
@@ -1523,6 +1523,265 @@ async fn load_progressive_domain_spec(
         .map_err(|e| laravel::abort_with(422, e))
 }
 
+/// Search the live internet (`web_search`) across DuckDuckGo, Bing, GitHub REST, Wikipedia, and optional Tavily API for real-world dimensions, standards, libraries, or facts.
+#[ai::tool]
+async fn web_search(
+    agent: &DirectorBunnyAgent,
+    ctx: ToolContext,
+    /// Search query keywords (e.g. `"ISO M8 thread pitch dimensions mm"` or `"Three.js AgXToneMapping documentation"`).
+    query: String,
+    /// Maximum results to return (`1..=15`, default `6`).
+    max_results: Option<usize>,
+    /// Optional domain filter (e.g. `"github.com"` or `"threejs.org"`).
+    domain_filter: Option<String>,
+) -> laravel::Result<Value> {
+    let _ = agent;
+    ctx.progress(format!("Searching live web for '{}'...", query));
+    crate::web_intel::web_search_live(&query, max_results.unwrap_or(6), domain_filter.as_deref())
+        .await
+        .map_err(|e| laravel::abort_with(422, e))
+}
+
+/// Look up live online technical & library documentation (`docs_lookup`) via Context7 LLMs.txt, `docs.rs`, GitHub docs, and `taehnkim/webxtract` Markdown + code extraction.
+#[ai::tool]
+async fn docs_lookup(
+    agent: &DirectorBunnyAgent,
+    ctx: ToolContext,
+    /// Library, framework, crate, or standard name (e.g. `"three.js"`, `"tokio"`, `"gltf-2.0"`, `"rattle"`).
+    library_or_topic: String,
+    /// Specific API, function, or topic query (e.g. `"AnimationMixer clipAction crossFadeTo"`).
+    query: String,
+) -> laravel::Result<Value> {
+    ctx.progress(format!(
+        "Looking up live documentation for {} ({})...",
+        library_or_topic, query
+    ));
+    crate::web_intel::docs_lookup_live(
+        &agent.state.workspace_root,
+        &library_or_topic,
+        &query,
+        Some(14_000),
+    )
+    .await
+    .map_err(|e| laravel::abort_with(422, e))
+}
+
+/// Extract clean structured Markdown, metadata, code blocks, and equations from any live web URL using the built-in `taehnkim/webxtract` (`v0.0.7` local ML GBDT DOM model).
+#[ai::tool]
+async fn web_extract(
+    agent: &DirectorBunnyAgent,
+    ctx: ToolContext,
+    /// Target `https://...` webpage URL to fetch and extract with `taehnkim/webxtract`.
+    url: String,
+    /// Optional focus keywords to prioritize relevant sections on very long pages.
+    focus_query: Option<String>,
+    /// Prepend YAML metadata frontmatter to extracted Markdown (default `false`).
+    include_frontmatter: Option<bool>,
+) -> laravel::Result<Value> {
+    ctx.progress(format!("Extracting webpage via taehnkim/webxtract: {}...", url));
+    let rep = crate::web_intel::web_extract_url(
+        &agent.state.workspace_root,
+        &url,
+        focus_query.as_deref(),
+        Some(16_000),
+        include_frontmatter.unwrap_or(false),
+    )
+    .await
+    .map_err(|e| laravel::abort_with(422, e))?;
+    Ok(serde_json::to_value(rep).unwrap_or_else(|_| json!({ "ok": false })))
+}
+
+/// List all available domain Skills (`SKILL.md`) and installed Plugins (`plugin.json`) in the workspace.
+#[ai::tool]
+async fn list_skills(agent: &DirectorBunnyAgent) -> laravel::Result<Value> {
+    let skills = crate::skills_plugins::list_skills(&agent.state.workspace_root, false);
+    let plugins = crate::skills_plugins::list_installed_plugins(&agent.state.workspace_root);
+    let plugin_tools: Vec<Value> = crate::skills_plugins::list_active_plugin_tools(&agent.state.workspace_root)
+        .into_iter()
+        .map(|(pid, t)| {
+            json!({
+                "plugin_id": pid,
+                "name": t.name,
+                "description": t.description,
+                "parameters_schema": t.parameters_schema,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "ok": true,
+        "skills": skills,
+        "installed_plugins": plugins,
+        "active_plugin_tools": plugin_tools,
+    }))
+}
+
+/// Load the full Markdown playbook (`SKILL.md`) of a domain skill (e.g. `"animation-choreography"`, `"pbr-lighting-materials"`, `"mechanical-cad-printing"`, `"web-research-workflow"`, or any installed skill).
+#[ai::tool]
+async fn load_skill(
+    agent: &DirectorBunnyAgent,
+    /// Skill slug or name (e.g. `"animation-choreography"`).
+    name: String,
+) -> laravel::Result<Value> {
+    let doc = crate::skills_plugins::load_skill_document(&agent.state.workspace_root, &name)
+        .map_err(|e| laravel::abort_with(404, e))?;
+    Ok(json!({
+        "ok": true,
+        "slug": doc.summary.slug,
+        "title": doc.summary.title,
+        "category": doc.summary.category,
+        "source_kind": doc.summary.source_kind,
+        "instructions_markdown": doc.markdown_body,
+    }))
+}
+
+/// Install a Skill (`SKILL.md`) or Plugin (`plugin.json`) from a GitHub repository (`owner/repo` or `https://github.com/...`), raw URL, or Featured Catalog ID (`turntable-showcase-pack`, `procedural-architecture-pack`, `shader-gemstone-pack`, `ipc7351-pcb-footprint-pack`).
+#[ai::tool]
+async fn install_skill_or_plugin(
+    agent: &DirectorBunnyAgent,
+    ctx: ToolContext,
+    /// GitHub URL (`https://github.com/owner/repo`), `SKILL.md` / `plugin.json` URL, or Featured Catalog ID.
+    source: String,
+) -> laravel::Result<Value> {
+    ctx.progress(format!("Installing skill/plugin from '{}'...", source));
+    crate::skills_plugins::install_skill_or_plugin_from_source(&agent.state.workspace_root, &source)
+        .await
+        .map_err(|e| laravel::abort_with(422, e))
+}
+
+/// Invoke a custom tool contributed by an enabled installed plugin (`<enabled_plugin_tools>`).
+#[ai::tool]
+async fn invoke_plugin_tool(
+    agent: &DirectorBunnyAgent,
+    ctx: ToolContext,
+    /// Exact plugin tool name (e.g. `"generate_turntable_camera_rig"`).
+    tool_name: String,
+    /// JSON object arguments matching the plugin tool's `parameters_schema`.
+    arguments: Value,
+) -> laravel::Result<Value> {
+    ctx.progress(format!("Running plugin tool '{}'...", tool_name));
+    crate::skills_plugins::execute_plugin_custom_tool(
+        &agent.state.workspace_root,
+        &tool_name,
+        &arguments,
+    )
+    .await
+    .map_err(|e| laravel::abort_with(422, e))
+}
+
+/// Render a multi-frame (`3x2` storyboard grid, default 6 frames) **3D Animation Choreography Filmstrip** (`space_{id}_filmstrip.png`) and run a multi-frame Swept-AABB continuous collision & framing audit!
+#[ai::tool]
+async fn preview_animation_filmstrip(
+    agent: &DirectorBunnyAgent,
+    ctx: ToolContext,
+    /// Optional candidate Bob `.pipe` script; omit to audit & render the current workspace script.
+    candidate_script: Option<String>,
+    /// Number of key timestamps to sample across the clip (`4..=8`, default `6`).
+    sample_count: Option<usize>,
+    /// Optional override duration in seconds (defaults to `frames / fps` parsed from `render(...)`).
+    duration_sec: Option<f64>,
+) -> laravel::Result<Value> {
+    ctx.progress("Rendering multi-frame 3D animation storyboard filmstrip & auditing Swept-AABB motion...");
+    let (_, stored) = agent
+        .state
+        .store
+        .get_space_script_and_cartridge(agent.space_id)
+        .map_err(|e| laravel::abort_with(404, e))?;
+    let code = candidate_script
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&stored);
+    let c3d = Cartridge3dStudio::new(&agent.state.vendor_bob_dir);
+    let res = c3d
+        .render_animation_filmstrip(
+            agent.space_id as u64,
+            code,
+            &agent.state.artifacts_dir,
+            sample_count.unwrap_or(6),
+            duration_sec,
+            260,
+            10,
+            true,
+        )
+        .await
+        .map_err(|e| laravel::abort_with(422, e))?;
+
+    let filmstrip_url = res
+        .composite_png_path
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .and_then(|f| cache_busted_artifact_url(&agent.state.artifacts_dir, f));
+
+    Ok(json!({
+        "ok": true,
+        "filmstrip_url": filmstrip_url,
+        "sample_count": res.sample_count,
+        "elapsed_ms": res.elapsed_ms,
+        "choreography": res.metadata,
+        "kinematics_audit": res.kinematics_audit,
+    }))
+}
+
+/// Render a multi-frame local hardware GPU/CPU 3D animation video (`.mp4` or `.gif`) at `0 Colab CU` and publish it to the Web Studio player!
+#[ai::tool]
+async fn render_animation_video(
+    agent: &DirectorBunnyAgent,
+    ctx: ToolContext,
+    /// Optional Bob `.pipe` script; omit to render the current workspace script.
+    script: Option<String>,
+    /// Frame count (`12..=240`, default parsed from script or `48`).
+    frames: Option<u32>,
+    /// Frames per second (`12..=60`, default parsed from script or `24`).
+    fps: Option<u32>,
+    /// Output format: `"mp4"` (default) or `"gif"`.
+    format: Option<String>,
+    /// Samples per pixel (`6..=64`, default `14`).
+    spp: Option<u32>,
+) -> laravel::Result<Value> {
+    ctx.progress("Rendering multi-frame 3D animation video on local Bob-GPU...");
+    let (_, stored) = agent
+        .state
+        .store
+        .get_space_script_and_cartridge(agent.space_id)
+        .map_err(|e| laravel::abort_with(404, e))?;
+    let code = script
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&stored);
+    let meta = omnirattle_cartridge_3d::parse_choreography_metadata(code);
+    let want_mp4 = format.as_deref().unwrap_or("mp4") != "gif";
+    let c3d = Cartridge3dStudio::new(&agent.state.vendor_bob_dir);
+    let res = c3d
+        .render_local_animation(
+            agent.space_id as u64,
+            code,
+            &agent.state.artifacts_dir,
+            frames.unwrap_or(meta.frames.clamp(24, 120)),
+            fps.unwrap_or(meta.fps),
+            spp.unwrap_or(14),
+            (480, 480),
+            want_mp4,
+            true,
+        )
+        .await
+        .map_err(|e| laravel::abort_with(422, e))?;
+    let fname = res
+        .media_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("anim.mp4");
+    let media_url = cache_busted_artifact_url(&agent.state.artifacts_dir, fname);
+    Ok(json!({
+        "ok": true,
+        "format": res.format,
+        "frames": res.frames,
+        "fps": res.fps,
+        "used_gpu": res.used_gpu,
+        "elapsed_ms": res.elapsed_ms,
+        "media_url": media_url,
+    }))
+}
+
 /// Directly evaluate and commit a workspace modeling/PCB/Blood script, hot-reloading the live Web UI canvas!
 #[ai::tool]
 async fn evaluate_workspace_script(
@@ -2132,6 +2391,124 @@ async fn subagent_run_js_ptc(
     Ok(serde_json::to_value(rep).unwrap_or_else(|_| json!({ "ok": false })))
 }
 
+/// Live internet search (`subagent_web_search`) for real-world product dimensions, standards, libraries, or reference URLs.
+#[ai::tool]
+async fn subagent_web_search(
+    agent: &AutonomousSubagentWorker,
+    /// Search query keywords.
+    query: String,
+    /// Max results (`1..=10`, default `5`).
+    max_results: Option<usize>,
+) -> laravel::Result<Value> {
+    let _ = agent;
+    crate::web_intel::web_search_live(&query, max_results.unwrap_or(5), None)
+        .await
+        .map_err(|e| laravel::abort_with(422, e))
+}
+
+/// Live technical documentation lookup (`subagent_docs_lookup`) via Context7, `docs.rs`, GitHub, and `taehnkim/webxtract`.
+#[ai::tool]
+async fn subagent_docs_lookup(
+    agent: &AutonomousSubagentWorker,
+    /// Library, framework, or topic name.
+    library_or_topic: String,
+    /// Specific API or feature query.
+    query: String,
+) -> laravel::Result<Value> {
+    crate::web_intel::docs_lookup_live(
+        &agent.state.workspace_root,
+        &library_or_topic,
+        &query,
+        Some(12_000),
+    )
+    .await
+    .map_err(|e| laravel::abort_with(422, e))
+}
+
+/// Extract clean Markdown & code blocks from a URL using built-in `taehnkim/webxtract` (`v0.0.7` ML DOM model).
+#[ai::tool]
+async fn subagent_web_extract(
+    agent: &AutonomousSubagentWorker,
+    /// Target `https://...` URL to extract.
+    url: String,
+    /// Optional focus query for long documents.
+    focus_query: Option<String>,
+) -> laravel::Result<Value> {
+    let rep = crate::web_intel::web_extract_url(
+        &agent.state.workspace_root,
+        &url,
+        focus_query.as_deref(),
+        Some(14_000),
+        false,
+    )
+    .await
+    .map_err(|e| laravel::abort_with(422, e))?;
+    Ok(serde_json::to_value(rep).unwrap_or_else(|_| json!({ "ok": false })))
+}
+
+/// Load a domain Skill playbook (`SKILL.md`, e.g. `"animation-choreography"`, `"pbr-lighting-materials"`).
+#[ai::tool]
+async fn subagent_load_skill(
+    agent: &AutonomousSubagentWorker,
+    /// Skill slug (e.g. `"animation-choreography"`).
+    name: String,
+) -> laravel::Result<Value> {
+    let doc = crate::skills_plugins::load_skill_document(&agent.state.workspace_root, &name)
+        .map_err(|e| laravel::abort_with(404, e))?;
+    Ok(json!({
+        "ok": true,
+        "slug": doc.summary.slug,
+        "title": doc.summary.title,
+        "instructions_markdown": doc.markdown_body,
+    }))
+}
+
+/// Render a 6-frame `3x2` 3D Animation Storyboard Filmstrip and run Swept-AABB motion collision audit.
+#[ai::tool]
+async fn subagent_preview_filmstrip(
+    agent: &AutonomousSubagentWorker,
+    /// Optional candidate Bob `.pipe` script; omit to audit the current workspace script.
+    candidate_script: Option<String>,
+    /// Number of key timestamps (`4..=8`, default `6`).
+    sample_count: Option<usize>,
+) -> laravel::Result<Value> {
+    let (_, stored) = agent
+        .state
+        .store
+        .get_space_script_and_cartridge(agent.space_id)
+        .map_err(|e| laravel::abort_with(404, e))?;
+    let code = candidate_script
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&stored);
+    let c3d = Cartridge3dStudio::new(&agent.state.vendor_bob_dir);
+    let res = c3d
+        .render_animation_filmstrip(
+            agent.space_id as u64,
+            code,
+            &agent.state.artifacts_dir,
+            sample_count.unwrap_or(6),
+            None,
+            240,
+            8,
+            true,
+        )
+        .await
+        .map_err(|e| laravel::abort_with(422, e))?;
+    let filmstrip_url = res
+        .composite_png_path
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .and_then(|f| cache_busted_artifact_url(&agent.state.artifacts_dir, f));
+    Ok(json!({
+        "ok": true,
+        "filmstrip_url": filmstrip_url,
+        "choreography": res.metadata,
+        "kinematics_audit": res.kinematics_audit,
+    }))
+}
+
 #[ai::agent]
 impl Agent for AutonomousSubagentWorker {
     fn instructions(&self) -> String {
@@ -2170,7 +2547,12 @@ impl Agent for AutonomousSubagentWorker {
     fn tools(&self) -> Tools<Self> {
         ai::tools![
             subagent_read_spec,
+            subagent_load_skill,
+            subagent_web_search,
+            subagent_docs_lookup,
+            subagent_web_extract,
             subagent_inspect_geometry,
+            subagent_preview_filmstrip,
             subagent_commit_script,
             subagent_run_js_ptc
         ]
@@ -2735,21 +3117,23 @@ impl Agent for DirectorBunnyAgent {
         // Strictly byte-identical static prefix across compaction window (`arXiv:2612.13801` §3.4)
         format!(
             concat!(
-                "You are DirectorBunny, the OmniRattle v3.2 Chief Engineering & 3D Studio AI Agent.\n",
+                "You are DirectorBunny, the OmniRattle v0.4 Chief Engineering, Web-Connected Research & 3D Choreography AI Agent.\n",
                 "Core Operating Principles:\n",
                 "1. Autonomous Subagent Orchestration (MiniMax Code & Codex Pattern): You decide dynamically when to work directly vs when to spawn isolated subagents!\n",
                 "   - For simple questions or single quick parameter edits, act directly.\n",
-                "   - For multi-part 3D/PCB/Blood designs, complex `@materials`/`@anim`/`@rig`/`@sculta` tasks, parallel exploration, mathematical clearance checks, or independent review, ",
+                "   - For multi-part 3D/PCB/Blood designs, complex `@materials`/`@anim`/`@rig`/`@sculta` choreography, parallel web/docs research, mathematical clearance checks, or independent review, ",
                 "autonomously spawn isolated subagents via `spawn_subagent` (roles: `explorer`, `sculptor`, `animator`, `prover`, `reviewer`, or custom specialist), ",
-                "`spawn_parallel_subagents` (2-6 concurrent workers), `send_subagent_input` (follow-up with an existing subagent), and `wait_subagents` (await background workers). ",
-                "Subagents keep heavy spec lookups and trial iterations out of your main context window!\n",
-                "2. Progressive Spec First: Before writing unfamiliar Bob `.pipe` (`core`, `materials`, `scene`, `anim`, `rig`, `sculta`), ",
-                "PCB layouts, or Blood modules, consult `load_progressive_domain_spec` (or delegate an `explorer` subagent).\n",
-                "3. Live Verification & Multi-Material Rules: Prefix EVERY intermediate CSG cutter/blank with `_` (e.g. `_outer`, `_inner_cut`), NEVER merge distinct-material parts with `+` ",
-                "(keep `base`, `saucer`, `cup` as separate top-level variables), and always verify `WT=ok` via `evaluate_workspace_script` (or a `sculptor` subagent).\n",
-                "4. Programmatic Tool Calling (PTC): Use `execute_ptc_js` or `tool_search` + `tool_invoke` for parametric sweeps, 4-view contact sheets, or local GPU `.mp4`/`.gif` renders.\n",
-                "5. Honor every rule in `<active_constraint_ledger>` and record new user rules via `record_persistent_constraint`.\n",
-                "6. Never request paid Colab GPU rendering (`dispatch_colab_master_render`) until local Bob watertightness (`WT=ok`) passes.\n\n",
+                "`spawn_parallel_subagents` (2-6 concurrent workers), `send_subagent_input`, and `wait_subagents`.\n",
+                "2. Live Internet Search, Docs Lookup & `taehnkim/webxtract` Extraction:\n",
+                "   - Use `web_search` for live facts, real-world dimensions, standards, or URLs.\n",
+                "   - Use `docs_lookup` for live technical/library/API documentation.\n",
+                "   - Use `web_extract` (powered by built-in `taehnkim/webxtract` v0.0.7 ML DOM model) to extract clean Markdown, code blocks, and equations from any webpage URL.\n",
+                "3. Domain Skills (`SKILL.md`) & Extensible Plugins:\n",
+                "   - Check `<enabled_skills>` and `<enabled_plugin_tools>` in the prompt context. Call `load_skill` (e.g. `animation-choreography`, `pbr-lighting-materials`, `mechanical-cad-printing`, `web-research-workflow`) before executing specialized work, `install_skill_or_plugin` to install new GitHub/catalog extensions, and `invoke_plugin_tool` to run plugin tools.\n",
+                "4. Expressive 3D Animation Choreography & Storyboard Filmstrip Verification:\n",
+                "   - For 3D animations, load `animation-choreography` + `load_progressive_domain_spec` (`anim` / `rig`), combine multi-act `keys(t, [...], ease=\"spring\"|\"bounce\"|\"smooth\")`, phase offsets, `follow(spline, u, bank=...)` camera/object paths, or `skeleton` + `cycle` + IK `reach` + `jiggle` + `clips(...)`.\n",
+                "   - After committing an animated script with `evaluate_workspace_script`, ALWAYS verify motion across time via `preview_animation_filmstrip` (checks Swept-AABB collisions & renders a 6-frame storyboard filmstrip), and call `render_animation_video` when the user asks for an `.mp4`/`.gif` video!\n",
+                "5. Multi-Material & Watertight Rules: Prefix EVERY intermediate CSG cutter/blank with `_` (e.g. `_outer`, `_inner_cut`), NEVER merge distinct-material parts with `+`, honor `<active_constraint_ledger>`, and verify `WT=ok` before any paid `dispatch_colab_master_render`.\n\n",
                 "{}"
             ),
             self.state.deferred_tools.render_frozen_compact_catalog()
@@ -2826,6 +3210,15 @@ impl Agent for DirectorBunnyAgent {
         );
 
         ai::tools![
+            web_search,
+            docs_lookup,
+            web_extract,
+            list_skills,
+            load_skill,
+            install_skill_or_plugin,
+            invoke_plugin_tool,
+            preview_animation_filmstrip,
+            render_animation_video,
             spawn_subagent,
             spawn_parallel_subagents,
             send_subagent_input,
@@ -2975,7 +3368,7 @@ fn build_prior_history_messages(
     history
 }
 
-/// Core streaming multi-agent turn runner (used by both SSE `/api/agent/stream` and JSON `/api/agent/run`).
+/// Core streaming multi-agent turn runner (used by both async/SSE and synchronous `/api/agent/run`).
 /// Must be called inside `laravel_app.scope(...)`!
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_streaming_agent_turn(
@@ -2988,7 +3381,36 @@ pub async fn execute_streaming_agent_turn(
     current_script: &str,
     target_part_hint: Option<&str>,
 ) -> Result<OrchestratedTurnOutcome, String> {
-    let run_id = format!("run_{}", &Uuid::new_v4().simple().to_string()[..10]);
+    execute_streaming_agent_turn_with_run_id(
+        laravel_app,
+        state,
+        space_id,
+        conversation_id,
+        cartridge_id,
+        user_prompt,
+        current_script,
+        target_part_hint,
+        None,
+    )
+    .await
+}
+
+/// Core streaming multi-agent turn runner with optional pre-allocated `run_id` (for 0ms async dispatch).
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_streaming_agent_turn_with_run_id(
+    laravel_app: Application,
+    state: Arc<StudioRuntimeState>,
+    space_id: i64,
+    conversation_id: Option<String>,
+    cartridge_id: &str,
+    user_prompt: &str,
+    current_script: &str,
+    target_part_hint: Option<&str>,
+    preallocated_run_id: Option<String>,
+) -> Result<OrchestratedTurnOutcome, String> {
+    let run_id = preallocated_run_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("run_{}", &Uuid::new_v4().simple().to_string()[..10]));
     let conv = match conversation_id.filter(|s| !s.trim().is_empty()) {
         Some(cid) => state
             .store
@@ -3000,9 +3422,21 @@ pub async fn execute_streaming_agent_turn(
     };
     let conv_id = conv.id.clone();
 
+    // Ensure an RAII lifecycle guard is active immediately so even early exits clean up any pre-queued run entry!
+    let (cancelled, _steering_notes, _run_guard) = state.event_bus.register_run_with_lifecycle(
+        &run_id,
+        space_id,
+        &conv_id,
+        "resolving",
+        "Auto",
+        RunStatePhase::Planning,
+    );
+
     let policy = state.store.get_routing_policy(space_id)?;
     let (_, constraints_block) = state.store.active_constraints_capped_500_tok(space_id)?;
     let trailing_notices = state.deferred_tools.render_trailing_window_notices();
+    let skills_plugins_block =
+        crate::skills_plugins::render_skills_and_plugins_prompt_context(&state.workspace_root);
 
     let est_subtasks = if user_prompt.contains("并且")
         || user_prompt.contains("同时")
@@ -3139,7 +3573,13 @@ pub async fn execute_streaming_agent_turn(
         0.0,
     )));
 
-    let (cancelled, _steering_notes) = state.event_bus.register_run(&run_id);
+    // Upgrade active run state-machine entry with resolved model/regime and start `2.5s` keep-alive heartbeat!
+    state.event_bus.update_run_metadata(
+        &run_id,
+        &active_binding.model_id,
+        &format!("{regime:?}"),
+    );
+    state.event_bus.spawn_heartbeat_for_run(&run_id);
 
     state.event_bus.emit(StudioSseEvent::RunStarted {
         run_id: run_id.clone(),
@@ -3156,7 +3596,7 @@ pub async fn execute_streaming_agent_turn(
         .unwrap_or_default();
 
     let full_prompt = format!(
-        "{constraints_block}\n{trailing_notices}\n<active_domain_cartridge>{cartridge_id}</active_domain_cartridge>{target_clause}\n<current_workspace_script>\n{current_script}\n</current_workspace_script>\n\nUser request: {user_prompt}"
+        "{constraints_block}\n{trailing_notices}\n{skills_plugins_block}\n<active_domain_cartridge>{cartridge_id}</active_domain_cartridge>{target_clause}\n<current_workspace_script>\n{current_script}\n</current_workspace_script>\n\nUser request: {user_prompt}"
     );
 
     let bunny = DirectorBunnyAgent {
@@ -3266,7 +3706,15 @@ pub async fn resume_paused_tool_approval(
         IncentivePolicyConfig::default(),
         0.0,
     )));
-    let (cancelled, _) = state.event_bus.register_run(&run_id);
+    let (cancelled, _, _resume_guard) = state.event_bus.register_run_with_lifecycle(
+        &run_id,
+        paused.space_id,
+        conversation_id,
+        &active_binding.model_id,
+        "ResumedApproval",
+        RunStatePhase::Planning,
+    );
+    state.event_bus.spawn_heartbeat_for_run(&run_id);
     let epoch_before = state
         .store
         .get_space(paused.space_id)
@@ -3340,6 +3788,7 @@ async fn consume_director_stream(
     epoch_before: i64,
 ) -> Result<OrchestratedTurnOutcome, String> {
     let mut thinking_acc = String::new();
+    let mut last_seen_think_step: Option<usize> = None;
     let mut text_acc = String::new();
     let mut tool_records: Vec<Value> = Vec::new();
     let mut subagent_records: Vec<Value> = Vec::new();
@@ -3351,6 +3800,9 @@ async fn consume_director_stream(
             Ok(e) => e,
             Err(err) => {
                 let err_s = err.to_string();
+                state
+                    .event_bus
+                    .transition_phase(run_id, RunStatePhase::Failed, err_s.clone());
                 state.event_bus.emit(StudioSseEvent::RunError {
                     run_id: run_id.to_string(),
                     space_id,
@@ -3363,22 +3815,24 @@ async fn consume_director_stream(
 
         match ev {
             Event::ReasoningDelta { delta, .. } => {
+                let (_seg_id, step_idx) =
+                    state
+                        .event_bus
+                        .record_reasoning_delta(run_id, "DirectorBunny", &delta);
+                if let Some(prev_idx) = last_seen_think_step
+                    && prev_idx != step_idx
+                    && !thinking_acc.ends_with("\n\n")
+                {
+                    thinking_acc.push_str("\n\n");
+                }
+                last_seen_think_step = Some(step_idx);
                 thinking_acc.push_str(&delta);
-                state.event_bus.emit(StudioSseEvent::ReasoningDelta {
-                    run_id: run_id.to_string(),
-                    conversation_id: conv_id.to_string(),
-                    agent_name: "DirectorBunny".into(),
-                    delta,
-                });
             }
             Event::TextDelta { delta, .. } => {
                 text_acc.push_str(&delta);
-                state.event_bus.emit(StudioSseEvent::TextDelta {
-                    run_id: run_id.to_string(),
-                    conversation_id: conv_id.to_string(),
-                    agent_name: "DirectorBunny".into(),
-                    delta,
-                });
+                state
+                    .event_bus
+                    .record_text_delta(run_id, "DirectorBunny", &delta);
             }
             Event::ToolCall(tc) => {
                 if tc.name == "run_adversarial_verifier" {
@@ -3411,24 +3865,21 @@ async fn consume_director_stream(
                     "arguments": tc.arguments,
                     "status": "running",
                 }));
-                state.event_bus.emit(StudioSseEvent::ToolCallStarted {
-                    run_id: run_id.to_string(),
-                    conversation_id: conv_id.to_string(),
-                    agent_name: "DirectorBunny".into(),
-                    call_id: tc.id,
-                    tool_name: tc.name,
-                    arguments: tc.arguments,
-                });
+                state.event_bus.record_tool_call_started(
+                    run_id,
+                    "DirectorBunny",
+                    &tc.id,
+                    &tc.name,
+                    &tc.arguments,
+                    is_subagent,
+                );
             }
             Event::ToolResult { result, preliminary } => {
                 let out_txt = result.output.as_text();
                 if preliminary {
-                    state.event_bus.emit(StudioSseEvent::ToolProgress {
-                        run_id: run_id.to_string(),
-                        conversation_id: conv_id.to_string(),
-                        call_id: result.id,
-                        message: out_txt,
-                    });
+                    state
+                        .event_bus
+                        .record_tool_progress(run_id, &result.id, &out_txt);
                 } else {
                     let preview: String = out_txt.chars().take(1200).collect();
                     for tr in &mut tool_records {
@@ -3443,18 +3894,22 @@ async fn consume_director_stream(
                             sr["summary"] = json!(preview);
                         }
                     }
-                    state.event_bus.emit(StudioSseEvent::ToolCallFinished {
-                        run_id: run_id.to_string(),
-                        conversation_id: conv_id.to_string(),
-                        agent_name: "DirectorBunny".into(),
-                        call_id: result.id,
-                        tool_name: result.name,
-                        failed: result.failed,
-                        output_preview: preview,
-                    });
+                    state.event_bus.record_tool_call_finished(
+                        run_id,
+                        "DirectorBunny",
+                        &result.id,
+                        &result.name,
+                        result.failed,
+                        &preview,
+                    );
                 }
             }
             Event::ToolApprovalRequest { pending_approvals } => {
+                state.event_bus.transition_phase(
+                    run_id,
+                    RunStatePhase::AwaitingApproval,
+                    "等待人工确认算力/远程操作…",
+                );
                 state.event_bus.emit(StudioSseEvent::ApprovalPaused {
                     run_id: run_id.to_string(),
                     space_id,
@@ -3543,6 +3998,11 @@ async fn consume_director_stream(
         .unwrap_or(epoch_before);
     let mut verifier_report = None;
     if !resp.is_awaiting_approval() && epoch_after > epoch_before && !verifier_already_called {
+        state.event_bus.transition_phase(
+            run_id,
+            RunStatePhase::Verifying,
+            "正在渲染四视图并执行零信任多模态终审…",
+        );
         if let Ok(mut rep) = run_independent_multimodal_verifier(
             state,
             space_id,
@@ -3555,6 +4015,11 @@ async fn consume_director_stream(
         {
             // Self-healing corrective loop if deterministic gate detected a leak or Z-fighting!
             if !rep.passed && !live_auth.access_secret.starts_with("fake_") {
+                state.event_bus.transition_phase(
+                    run_id,
+                    RunStatePhase::SelfHealing,
+                    "终审发现拓扑/曝光问题，正在自动自愈修正…",
+                );
                 let (_, broken_script) = state
                     .store
                     .get_space_script_and_cartridge(space_id)
@@ -3609,7 +4074,24 @@ async fn consume_director_stream(
         .and_then(|v| serde_json::to_value(v).ok());
     let approvals_val = serde_json::to_value(&resp.pending_approvals).unwrap_or_else(|_| json!([]));
 
-    let msg_id = state.store.append_studio_message(
+    let mut timeline_segments = state.event_bus.snapshot_timeline_segments(run_id);
+    let has_any_think_seg = timeline_segments
+        .iter()
+        .any(|s| matches!(s, TurnTimelineSegment::Thinking { .. }));
+    if !has_any_think_seg && !thinking_acc.trim().is_empty() {
+        timeline_segments.insert(
+            0,
+            TurnTimelineSegment::Thinking {
+                segment_id: "think_0".into(),
+                step_index: 0,
+                text: thinking_acc.clone(),
+                finished: true,
+            },
+        );
+    }
+    let timeline_json = serde_json::to_value(&timeline_segments).unwrap_or_else(|_| json!([]));
+
+    let msg_id = state.store.append_studio_message_with_timeline(
         conv_id,
         space_id,
         "assistant",
@@ -3624,7 +4106,18 @@ async fn consume_director_stream(
         &approvals_val,
         total_reward,
         &usage_json,
+        &timeline_json,
     )?;
+
+    state.event_bus.transition_phase(
+        run_id,
+        if resp.is_awaiting_approval() {
+            RunStatePhase::AwaitingApproval
+        } else {
+            RunStatePhase::Completed
+        },
+        "已完成",
+    );
 
     state.event_bus.emit(StudioSseEvent::RunFinished {
         run_id: run_id.to_string(),

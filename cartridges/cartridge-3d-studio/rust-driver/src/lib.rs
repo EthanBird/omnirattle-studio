@@ -52,6 +52,28 @@ pub struct LocalAnimationRenderResult {
     pub elapsed_ms: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChoreographyMetadata {
+    pub frames: u32,
+    pub fps: u32,
+    pub duration_sec: f64,
+    pub keyframe_times_sec: Vec<f64>,
+    pub clip_names: Vec<String>,
+    pub uses_skeleton_rig: bool,
+    pub uses_jiggle_physics: bool,
+    pub uses_camera_motion: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnimationFilmstripResult {
+    pub composite_png_path: Option<PathBuf>,
+    pub frame_paths: Vec<(f64, PathBuf)>,
+    pub sample_count: usize,
+    pub metadata: ChoreographyMetadata,
+    pub kinematics_audit: Value,
+    pub elapsed_ms: u64,
+}
+
 pub struct Cartridge3dStudio {
     pub vendor_bob_dir: PathBuf,
 }
@@ -672,6 +694,236 @@ impl Cartridge3dStudio {
             "frames": step_reports,
         }))
     }
+
+    /// Renders an N-frame (`4..=8`, default `6` as a `3x2` storyboard grid) **Animation Choreography Filmstrip**
+    /// (`space_{space_id}_filmstrip.png`) across key timestamps `0..duration_sec`, paired with a full
+    /// Swept-AABB continuous collision & per-frame camera visibility audit!
+    #[allow(clippy::too_many_arguments)]
+    pub async fn render_animation_filmstrip(
+        &self,
+        space_id: u64,
+        pipe_script: &str,
+        output_dir: &Path,
+        sample_count: usize,
+        duration_override_sec: Option<f64>,
+        panel_px: u32,
+        spp: u32,
+        prefer_gpu: bool,
+    ) -> Result<AnimationFilmstripResult, String> {
+        tokio::fs::create_dir_all(output_dir)
+            .await
+            .map_err(|e| format!("Failed creating filmstrip dir: {e}"))?;
+        let t0 = Instant::now();
+        let mut meta = parse_choreography_metadata(pipe_script);
+        if let Some(d_ovr) = duration_override_sec.filter(|d| *d > 0.05) {
+            meta.duration_sec = d_ovr;
+        }
+        let samples = sample_count.clamp(4, 8);
+        let px = panel_px.clamp(180, 480);
+        let ray_spp = spp.clamp(4, 48);
+
+        // Choose sample timestamps across [0 .. duration_sec]
+        let timestamps: Vec<f64> = (0..samples)
+            .map(|idx| {
+                if samples <= 1 {
+                    0.0
+                } else {
+                    meta.duration_sec * (idx as f64) / ((samples - 1) as f64)
+                }
+            })
+            .collect();
+
+        let bob = self.resolve_bob_binary(prefer_gpu);
+        let mut frame_paths = Vec::with_capacity(samples);
+
+        for (idx, &t_sec) in timestamps.iter().enumerate() {
+            let injected = inject_time_binding_for_single_frame(pipe_script, t_sec);
+            let f_path = output_dir.join(format!("space_{space_id}_film_{idx}.png"));
+            let mut cmd = Command::new(&bob);
+            cmd.arg("eval")
+                .arg("-q")
+                .arg("--frames")
+                .arg("1")
+                .arg("--size")
+                .arg(format!("{px}x{px}"))
+                .arg("--spp")
+                .arg(ray_spp.to_string())
+                .arg("--render")
+                .arg(&f_path)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| format!("Failed spawning bob filmstrip frame {idx}: {e}"))?;
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(injected.as_bytes()).await;
+            }
+            let out = child
+                .wait_with_output()
+                .await
+                .map_err(|e| format!("Failed awaiting bob filmstrip frame {idx}: {e}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "Filmstrip frame #{idx} (t={t_sec:.2}s) failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+            frame_paths.push(((t_sec * 1000.0).round() / 1000.0, f_path));
+        }
+
+        let composite_path = output_dir.join(format!("space_{space_id}_filmstrip.png"));
+        let mut ff = Command::new("ffmpeg");
+        ff.arg("-y").arg("-loglevel").arg("error");
+        for (_, p) in &frame_paths {
+            ff.arg("-i").arg(p);
+        }
+        let filter = match samples {
+            6 => "xstack=inputs=6:layout=0_0|w0_0|w0+w0_0|0_h0|w0_h0|w0+w0_h0".to_string(),
+            4 => "xstack=inputs=4:layout=0_0|w0_0|0_h0|w0_h0".to_string(),
+            8 => "xstack=inputs=8:layout=0_0|w0_0|w0+w0_0|w0+w0+w0_0|0_h0|w0_h0|w0+w0_h0|w0+w0+w0_h0".to_string(),
+            n => format!("hstack=inputs={n}"),
+        };
+        ff.arg("-filter_complex")
+            .arg(filter)
+            .arg("-frames:v")
+            .arg("1")
+            .arg(&composite_path);
+
+        let composite_png_path = match ff.output().await {
+            Ok(o) if o.status.success() && composite_path.exists() => Some(composite_path),
+            _ => frame_paths.get(samples / 2).map(|(_, p)| p.clone()),
+        };
+
+        let kinematics_audit = self
+            .audit_swept_kinematics(pipe_script, meta.duration_sec, samples)
+            .await
+            .unwrap_or_else(|e| json!({ "ok": false, "error": e }));
+
+        Ok(AnimationFilmstripResult {
+            composite_png_path,
+            frame_paths,
+            sample_count: samples,
+            metadata: meta,
+            kinematics_audit,
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+        })
+    }
+}
+
+fn inject_time_binding_for_single_frame(pipe_script: &str, t_sec: f64) -> String {
+    let mut injected = String::with_capacity(pipe_script.len() + 32);
+    let mut inserted = false;
+    for line in pipe_script.lines() {
+        let tr = line.trim_start();
+        if !inserted
+            && !tr.starts_with("render(")
+            && !tr.starts_with("clips(")
+            && !tr.starts_with("units(")
+            && !tr.starts_with('#')
+            && !tr.is_empty()
+        {
+            injected.push_str(&format!("t = {t_sec:.4}\n"));
+            inserted = true;
+        }
+        injected.push_str(line);
+        injected.push('\n');
+    }
+    if !inserted {
+        injected.push_str(&format!("\nt = {t_sec:.4}\n"));
+    }
+    injected
+}
+
+/// Extracts `frames`, `fps`, `duration_sec`, explicit `keys(...)` timestamps, and `clips(...)` names from a Bob `.pipe` script.
+pub fn parse_choreography_metadata(pipe_script: &str) -> ChoreographyMetadata {
+    let mut frames = 72u32;
+    let mut fps = 24u32;
+
+    if let Some(r_idx) = pipe_script.find("render(") {
+        let after = &pipe_script[r_idx..];
+        let header = after.split(')').next().unwrap_or(after);
+        if let Some(f_val) = parse_named_uint_arg(header, "frames") {
+            frames = f_val.max(1);
+        }
+        if let Some(fps_val) = parse_named_uint_arg(header, "fps") {
+            fps = fps_val.clamp(1, 120);
+        }
+    }
+
+    let duration_sec = ((frames as f64) / (fps.max(1) as f64)).max(0.5);
+
+    // Extract keyframe timestamps from `keys(..., [(t0, v0), (t1, v1, "spring"), ...])`
+    let mut kf_times = Vec::new();
+    for seg in pipe_script.split("keys(").skip(1) {
+        if let Some(bracket_start) = seg.find('[')
+            && let Some(bracket_end) = seg[bracket_start..].find(']')
+        {
+            let list_body = &seg[bracket_start + 1..bracket_start + bracket_end];
+            for tuple_chunk in list_body.split('(').skip(1) {
+                if let Some(first_num) = tuple_chunk.split([',', ')']).next()
+                    && let Ok(ts) = first_num.trim().parse::<f64>()
+                    && ts >= 0.0
+                    && ts <= 600.0
+                {
+                    let rounded = (ts * 1000.0).round() / 1000.0;
+                    if !kf_times.iter().any(|x: &f64| (*x - rounded).abs() < 1e-3) {
+                        kf_times.push(rounded);
+                    }
+                }
+            }
+        }
+    }
+    kf_times.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+
+    // Extract named animation clips from `clips("idle", "walk", spin=1.5)`
+    let mut clip_names = Vec::new();
+    if let Some(c_idx) = pipe_script.find("clips(") {
+        let after = &pipe_script[c_idx + 6..];
+        let args_str = after.split(')').next().unwrap_or("");
+        for token in args_str.split(',') {
+            let t = token.trim();
+            if t.is_empty() {
+                continue;
+            }
+            if let Some((kw, _)) = t.split_once('=') {
+                let name = kw.trim().trim_matches(['"', '\'']);
+                if !name.is_empty() {
+                    clip_names.push(name.to_string());
+                }
+            } else {
+                let name = t.trim_matches(['"', '\'']);
+                if !name.is_empty() {
+                    clip_names.push(name.to_string());
+                }
+            }
+        }
+    }
+
+    ChoreographyMetadata {
+        frames,
+        fps,
+        duration_sec,
+        keyframe_times_sec: kf_times,
+        clip_names,
+        uses_skeleton_rig: pipe_script.contains("skeleton(") || pipe_script.contains("cycle("),
+        uses_jiggle_physics: pipe_script.contains("jiggle("),
+        uses_camera_motion: pipe_script
+            .lines()
+            .any(|l| l.trim_start().starts_with("camera(") && (l.contains('t') || l.contains("cam_pos"))),
+    }
+}
+
+fn parse_named_uint_arg(fragment: &str, key: &str) -> Option<u32> {
+    for part in fragment.split([',', '(']) {
+        if let Some((k, v)) = part.split_once('=')
+            && k.trim() == key
+            && let Ok(n) = v.trim().parse::<u32>()
+        {
+            return Some(n);
+        }
+    }
+    None
 }
 
 fn parse_f64_triple(v: Option<&Value>) -> [f64; 3] {
@@ -861,7 +1113,7 @@ impl DomainCartridge for Cartridge3dStudio {
 
         // If script has animation (`frames > 1`) and we passed `--frames 1` for fast preview,
         // also export the full multi-frame animated `.glb` via fast CPU `bob eval -q --scene --out` (takes ~3ms, no pixel rendering)!
-        if generate_preview && pipe_script.contains("frames=") {
+        if generate_preview && (pipe_script.contains("frames=") || pipe_script.contains("clips(")) {
             let cpu_bob = self.resolve_bob_binary(false);
             let mut anim_glb_cmd = Command::new(&cpu_bob);
             anim_glb_cmd

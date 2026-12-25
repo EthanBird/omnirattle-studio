@@ -8,3 +8,4 @@ OmniRattle Studio builds upon and integrates the following open-source projects 
 4. **jcode (`1jehuang/jcode`)** — Architectural inspiration for multi-provider authentication, OpenCode Go dual-protocol (`/responses` + `/chat/completions`) incremental continuation, and non-chat model filtering.
 5. **MiniMax Code Architecture (`arXiv:2612.13801`)** — Research inspiration for Token/Attention efficiency layers, prefix-frozen compaction windows, dense potential-based process rewards, and zero-trust multimodal verification.
 6. **Three.js** — WebGL physically-based 3D viewport (`RoomEnvironment` IBL, `AgXToneMapping`, `GLTFLoader`).
+7. **webxtract (`taehnkim/webxtract` v0.0.7, MIT License)** — Zero-dependency local machine-learning (GBDT) DOM article, documentation, code-block, and Markdown extractor (`vendor/webxtract`).

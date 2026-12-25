@@ -20,6 +20,7 @@ import {
   PanelLeftOpen,
   Pencil,
   Plus,
+  Puzzle,
   RotateCcw,
   ShieldAlert,
   ShieldCheck,
@@ -34,6 +35,7 @@ import {
   ConversationRecord,
   DetectedLocalCliAuth,
   IncrementalTransportTelemetry,
+  LiveRunSnapshot,
   MiniAppRecord,
   PendingApprovalItem,
   ProviderCatalogEntry,
@@ -44,6 +46,7 @@ import {
   SpaceView,
   StudioMessageRecord,
   ToolCallTrace,
+  TurnTimelineSegment,
 } from "../types";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import { resolveArtifactUrl } from "../api/client";
@@ -64,6 +67,10 @@ interface AgentThreadViewProps {
   detectedLocalClis: DetectedLocalCliAuth[];
   miniApps: MiniAppRecord[];
   activeTasksCount: number;
+  activeRunsByConv: Record<string, LiveRunSnapshot>;
+  activeRun: LiveRunSnapshot | null;
+  skillsCount: number;
+  pluginsCount: number;
   liveRunId: string | null;
   liveReasoning: string;
   liveText: string;
@@ -74,6 +81,7 @@ interface AgentThreadViewProps {
   onExpandSidebar: () => void;
   onToggleArtifact: () => void;
   onOpenSettings: (tab?: string) => void;
+  onOpenExtensions: (tab?: "skills" | "plugins" | "webxtract") => void;
   onSelectSpaceAndConversation: (spaceId: number, convId?: string) => void;
   onCreateConversation: () => void;
   onSelectDirectorBinding: (providerSlug: string, modelId: string) => void;
@@ -147,6 +155,10 @@ export const AgentThreadView: React.FC<AgentThreadViewProps> = ({
   detectedLocalClis,
   miniApps,
   activeTasksCount,
+  activeRunsByConv,
+  activeRun,
+  skillsCount,
+  pluginsCount,
   liveRunId,
   liveReasoning,
   liveText,
@@ -157,6 +169,7 @@ export const AgentThreadView: React.FC<AgentThreadViewProps> = ({
   onExpandSidebar,
   onToggleArtifact,
   onOpenSettings,
+  onOpenExtensions,
   onSelectSpaceAndConversation,
   onCreateConversation,
   onSelectDirectorBinding,
@@ -191,7 +204,14 @@ export const AgentThreadView: React.FC<AgentThreadViewProps> = ({
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages.length, liveText, liveReasoning, liveTools.length]);
+  }, [
+    messages.length,
+    liveText,
+    liveReasoning,
+    liveTools.length,
+    activeRun?.segments?.length,
+    activeRun?.live_text,
+  ]);
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -243,6 +263,24 @@ export const AgentThreadView: React.FC<AgentThreadViewProps> = ({
 
   const friendlyToolLabel = (tc: ToolCallTrace) => {
     switch (tc.name) {
+      case "web_search":
+        return `联网搜索 (${tc.arguments?.query || ""})`;
+      case "docs_lookup":
+        return `查阅在线技术文档 (${tc.arguments?.library_or_topic || ""} · ${tc.arguments?.query || ""})`;
+      case "web_extract":
+        return `WebXtract 机器学习提取网页 (${tc.arguments?.url || ""})`;
+      case "list_skills":
+        return "扫描已启用 Skills 技能库与插件列表";
+      case "load_skill":
+        return `装载领域技能规范 (${tc.arguments?.name || ""})`;
+      case "install_skill_or_plugin":
+        return `安装扩展包 (${tc.arguments?.source || ""})`;
+      case "invoke_plugin_tool":
+        return `调用插件工具 (${tc.arguments?.tool_name || ""})`;
+      case "preview_animation_filmstrip":
+        return "渲染 3D 动画多帧分镜条并校验连续运动碰撞";
+      case "render_animation_video":
+        return `渲染本机 GPU 多帧动画 (${(tc.arguments?.format || "mp4").toUpperCase()})`;
       case "load_progressive_domain_spec":
         return `查阅领域规范 (${tc.arguments?.topic || "core"})`;
       case "evaluate_workspace_script":
@@ -369,7 +407,7 @@ export const AgentThreadView: React.FC<AgentThreadViewProps> = ({
               {isRunning ? (
                 <Loader2
                   size={13.5}
-                  className="pulse-dot"
+                  className="spin-icon"
                   style={{ color: "var(--accent-blue)", flexShrink: 0 }}
                 />
               ) : isFailed ? (
@@ -616,7 +654,7 @@ export const AgentThreadView: React.FC<AgentThreadViewProps> = ({
       <div key={keyId} className="step-row">
         <button className="step-trigger" onClick={() => toggleStep(keyId)}>
           {isRunning ? (
-            <Loader2 size={13} className="pulse-dot" />
+            <Loader2 size={13} className="spin-icon" style={{ color: "var(--accent-blue)" }} />
           ) : isOpen ? (
             <ChevronDown size={13} />
           ) : (
@@ -826,6 +864,14 @@ export const AgentThreadView: React.FC<AgentThreadViewProps> = ({
               </span>
             )}
             <span style={{ color: "var(--text-muted)", flexShrink: 0 }}>/</span>
+            {activeRun && (
+              <Loader2
+                size={13.5}
+                className="spin-icon"
+                style={{ color: "var(--accent-blue)", flexShrink: 0 }}
+                aria-label="当前会话正在运行"
+              />
+            )}
             <span
               style={{
                 fontWeight: 600,
@@ -840,6 +886,18 @@ export const AgentThreadView: React.FC<AgentThreadViewProps> = ({
             </span>
             <ChevronDown size={12.5} style={{ opacity: 0.6, flexShrink: 0 }} />
           </button>
+
+          {activeRun && (
+            <span
+              className="phase-status-pill tabular"
+              title={`${activeRun.phase_detail} (保活心跳 #${activeRun.heartbeat_seq})`}
+            >
+              <span>{activeRun.phase_label}</span>
+              <span style={{ opacity: 0.72 }}>
+                · {Math.max(1, Math.floor((activeRun.elapsed_ms || 0) / 1000))}s
+              </span>
+            </span>
+          )}
 
           <button
             className="icon-btn"
@@ -893,38 +951,49 @@ export const AgentThreadView: React.FC<AgentThreadViewProps> = ({
                   <span>新建对话</span>
                 </button>
               </div>
-              {conversations.map((c) => (
-                <div
-                  key={c.id}
-                  className={`nav-item ${c.id === activeConversationId ? "active" : ""}`}
-                  style={{ padding: "6px 10px" }}
-                  onClick={() => {
-                    setShowTopThreadMenu(false);
-                    if (space) onSelectSpaceAndConversation(space.space_id, c.id);
-                  }}
-                >
+              {conversations.map((c) => {
+                const isRunningConv = Boolean(activeRunsByConv[c.id]);
+                return (
                   <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      gap: 7,
-                      overflow: "hidden",
+                    key={c.id}
+                    className={`nav-item ${c.id === activeConversationId ? "active" : ""}`}
+                    style={{ padding: "6px 10px" }}
+                    onClick={() => {
+                      setShowTopThreadMenu(false);
+                      if (space) onSelectSpaceAndConversation(space.space_id, c.id);
                     }}
                   >
-                    <MessageSquare size={12.5} style={{ flexShrink: 0, opacity: 0.7 }} />
-                    <span
+                    <div
                       style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 7,
                         overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
                       }}
                     >
-                      {c.title}
-                    </span>
+                      {isRunningConv ? (
+                        <Loader2
+                          size={12.5}
+                          className="spin-icon"
+                          style={{ flexShrink: 0, color: "var(--accent-blue)" }}
+                        />
+                      ) : (
+                        <MessageSquare size={12.5} style={{ flexShrink: 0, opacity: 0.7 }} />
+                      )}
+                      <span
+                        style={{
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {c.title}
+                      </span>
+                    </div>
+                    {c.id === activeConversationId && <Check size={13} />}
                   </div>
-                  {c.id === activeConversationId && <Check size={13} />}
-                </div>
-              ))}
+                );
+              })}
 
               {spaces.length > 1 && (
                 <>
@@ -988,7 +1057,7 @@ export const AgentThreadView: React.FC<AgentThreadViewProps> = ({
 
           {activeTasksCount > 0 && (
             <span className="ghost-pill tabular" style={{ cursor: "default" }}>
-              <Loader2 size={12} className="pulse-dot" />
+              <Loader2 size={12} className="spin-icon" style={{ color: "var(--accent-blue)" }} />
               <span>{activeTasksCount} 后台子任务</span>
             </span>
           )}
@@ -1275,37 +1344,94 @@ export const AgentThreadView: React.FC<AgentThreadViewProps> = ({
 
             return (
               <div key={m.id} className="agent-turn">
-                {/* Compact Step Trace Vertical Timeline */}
-                {(m.thinking_text ||
+                {/* Chronologically Interleaved Segmented Thinking & Tool Step Timeline */}
+                {((m.timeline_segments && m.timeline_segments.length > 0) ||
+                  m.thinking_text ||
                   (m.tool_calls && m.tool_calls.length > 0) ||
                   m.verifier_report) && (
                   <div className="step-trace-list">
-                    {m.thinking_text && (
-                      <div className="step-row">
-                        <button
-                          className="step-trigger"
-                          onClick={() => toggleStep(thinkKey)}
-                        >
-                          {openSteps[thinkKey] ? (
-                            <ChevronDown size={13} />
-                          ) : (
-                            <ChevronRight size={13} />
-                          )}
-                          <Sparkles size={12.5} style={{ opacity: 0.75, flexShrink: 0 }} />
-                          <span>已思考推理 ({m.model_used || "Agent"})</span>
-                        </button>
-                        {openSteps[thinkKey] && (
-                          <div
-                            className="step-detail-box"
-                            style={{ whiteSpace: "pre-wrap" }}
-                          >
-                            {m.thinking_text}
+                    {m.timeline_segments && m.timeline_segments.length > 0 ? (
+                      (() => {
+                        const thinkCount = m.timeline_segments.filter(
+                          (s) => s.kind === "thinking" && s.text.trim().length > 0
+                        ).length;
+                        let seenThink = 0;
+                        return m.timeline_segments.map((seg: TurnTimelineSegment, sIdx: number) => {
+                          if (seg.kind === "thinking") {
+                            if (!seg.text.trim()) return null;
+                            seenThink += 1;
+                            const segKey = `m${m.id}_${seg.segment_id || sIdx}`;
+                            const segTitle =
+                              thinkCount > 1
+                                ? `已思考 · 第 ${seenThink} 段 (${m.model_used || "Agent"})`
+                                : `已思考推理 (${m.model_used || "Agent"})`;
+                            return (
+                              <div key={segKey} className="step-row">
+                                <button
+                                  className="step-trigger"
+                                  onClick={() => toggleStep(segKey)}
+                                >
+                                  {openSteps[segKey] ? (
+                                    <ChevronDown size={13} />
+                                  ) : (
+                                    <ChevronRight size={13} />
+                                  )}
+                                  <Sparkles size={12.5} style={{ opacity: 0.75, flexShrink: 0 }} />
+                                  <span>{segTitle}</span>
+                                </button>
+                                {openSteps[segKey] && (
+                                  <div
+                                    className="step-detail-box"
+                                    style={{ whiteSpace: "pre-wrap" }}
+                                  >
+                                    {seg.text}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          }
+                          return renderStepRow(
+                            {
+                              id: seg.id,
+                              name: seg.name,
+                              arguments: seg.arguments,
+                              status: seg.status,
+                              progress: seg.progress,
+                              output_preview: seg.output_preview,
+                            },
+                            `m${m.id}_${seg.id}`
+                          );
+                        });
+                      })()
+                    ) : (
+                      <>
+                        {m.thinking_text && (
+                          <div className="step-row">
+                            <button
+                              className="step-trigger"
+                              onClick={() => toggleStep(thinkKey)}
+                            >
+                              {openSteps[thinkKey] ? (
+                                <ChevronDown size={13} />
+                              ) : (
+                                <ChevronRight size={13} />
+                              )}
+                              <Sparkles size={12.5} style={{ opacity: 0.75, flexShrink: 0 }} />
+                              <span>已思考推理 ({m.model_used || "Agent"})</span>
+                            </button>
+                            {openSteps[thinkKey] && (
+                              <div
+                                className="step-detail-box"
+                                style={{ whiteSpace: "pre-wrap" }}
+                              >
+                                {m.thinking_text}
+                              </div>
+                            )}
                           </div>
                         )}
-                      </div>
+                        {m.tool_calls?.map((tc) => renderStepRow(tc, `m${m.id}_${tc.id}`))}
+                      </>
                     )}
-
-                    {m.tool_calls?.map((tc) => renderStepRow(tc, `m${m.id}_${tc.id}`))}
 
                     {m.verifier_report && (
                       <div className="step-row">
@@ -1529,35 +1655,104 @@ export const AgentThreadView: React.FC<AgentThreadViewProps> = ({
             );
           })}
 
-          {/* Live Streaming Active Turn */}
-          {showLiveStream && (
+          {/* Live Streaming Active Turn (Chronologically Segmented Thinking + Interleaved Tools) */}
+          {(showLiveStream || Boolean(activeRun)) && (
             <div className="agent-turn">
               <div className="step-trace-list">
-                {liveReasoning && (
-                  <div className="step-row">
-                    <button
-                      className="step-trigger"
-                      onClick={() => toggleStep("live_think")}
-                    >
-                      <Loader2 size={13} className="pulse-dot" />
-                      <span>正在思考…</span>
-                    </button>
-                    {(openSteps["live_think"] ?? true) && (
-                      <div
-                        className="step-detail-box"
-                        style={{ whiteSpace: "pre-wrap" }}
-                      >
-                        {liveReasoning}
+                {activeRun && activeRun.segments.length > 0 ? (
+                  (() => {
+                    let liveThinkIdx = 0;
+                    return activeRun.segments.map((seg, sIdx) => {
+                      if (seg.kind === "thinking") {
+                        if (!seg.text.trim()) return null;
+                        liveThinkIdx += 1;
+                        const segKey = `live_${activeRun.run_id}_${seg.segment_id || sIdx}`;
+                        // Auto-collapse finished earlier thought segments when a tool starts, keeping the active thought expanded!
+                        const isOpen = openSteps[segKey] ?? !seg.finished;
+                        return (
+                          <div key={segKey} className="step-row">
+                            <button
+                              className="step-trigger"
+                              onClick={() => toggleStep(segKey)}
+                            >
+                              {!seg.finished ? (
+                                <Loader2
+                                  size={13}
+                                  className="spin-icon"
+                                  style={{ color: "var(--accent-blue)", flexShrink: 0 }}
+                                />
+                              ) : isOpen ? (
+                                <ChevronDown size={13} />
+                              ) : (
+                                <ChevronRight size={13} />
+                              )}
+                              {seg.finished && (
+                                <Sparkles size={12.5} style={{ opacity: 0.75, flexShrink: 0 }} />
+                              )}
+                              <span>
+                                {!seg.finished
+                                  ? `正在思考 · 第 ${liveThinkIdx} 段…`
+                                  : `已完成第 ${liveThinkIdx} 段思考`}
+                              </span>
+                            </button>
+                            {isOpen && (
+                              <div
+                                className="step-detail-box"
+                                style={{ whiteSpace: "pre-wrap" }}
+                              >
+                                {seg.text}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      }
+                      return renderStepRow(
+                        {
+                          id: seg.id,
+                          name: seg.name,
+                          arguments: seg.arguments,
+                          status: seg.status,
+                          progress: seg.progress,
+                          output_preview: seg.output_preview,
+                        },
+                        `live_${activeRun.run_id}_${seg.id}`
+                      );
+                    });
+                  })()
+                ) : (
+                  <>
+                    {liveReasoning && (
+                      <div className="step-row">
+                        <button
+                          className="step-trigger"
+                          onClick={() => toggleStep("live_think")}
+                        >
+                          <Loader2
+                            size={13}
+                            className="spin-icon"
+                            style={{ color: "var(--accent-blue)" }}
+                          />
+                          <span>正在思考…</span>
+                        </button>
+                        {(openSteps["live_think"] ?? true) && (
+                          <div
+                            className="step-detail-box"
+                            style={{ whiteSpace: "pre-wrap" }}
+                          >
+                            {liveReasoning}
+                          </div>
+                        )}
                       </div>
                     )}
-                  </div>
+                    {liveTools.map((tc) => renderStepRow(tc, `live_${tc.id}`))}
+                  </>
                 )}
-                {liveTools.map((tc) => renderStepRow(tc, `live_${tc.id}`))}
               </div>
 
-              {liveText ? (
-                <MarkdownRenderer content={liveText} />
+              {(activeRun?.live_text || liveText) ? (
+                <MarkdownRenderer content={activeRun?.live_text || liveText} />
               ) : (
+                (!activeRun || activeRun.segments.length === 0) &&
                 !liveReasoning &&
                 liveTools.length === 0 && (
                   <div
@@ -1569,8 +1764,18 @@ export const AgentThreadView: React.FC<AgentThreadViewProps> = ({
                       fontSize: "var(--fs-sm)",
                     }}
                   >
-                    <Loader2 size={14} className="pulse-dot" />
-                    <span>{liveRunId ? "正在规划步骤…" : "正在连接模型并发送请求…"}</span>
+                    <Loader2
+                      size={14}
+                      className="spin-icon"
+                      style={{ color: "var(--accent-blue)" }}
+                    />
+                    <span>
+                      {activeRun
+                        ? `${activeRun.phase_detail || activeRun.phase_label}…`
+                        : liveRunId
+                        ? "正在规划步骤…"
+                        : "正在连接模型并发送请求…"}
+                    </span>
                   </div>
                 )
               )}
@@ -1906,6 +2111,23 @@ export const AgentThreadView: React.FC<AgentThreadViewProps> = ({
               </button>
 
               <button
+                className="icon-btn"
+                style={{ padding: "0 7px", gap: 4 }}
+                title="打开 Skills 技能库、GitHub 插件安装与 WebXtract 联网工作台"
+                onClick={() => {
+                  setShowModelMenu(false);
+                  setShowToolsMenu(false);
+                  onOpenExtensions("skills");
+                }}
+              >
+                <Puzzle size={14.5} />
+                <span style={{ fontSize: "var(--fs-2xs)" }}>
+                  Skills ({skillsCount})
+                  {pluginsCount > 0 ? ` · 插件 (${pluginsCount})` : ""}
+                </span>
+              </button>
+
+              <button
                 className={`icon-btn ${isBtwMode ? "active" : ""}`}
                 title="切换 /btw 并发旁路问答"
                 onClick={() => setIsBtwMode(!isBtwMode)}
@@ -1915,11 +2137,11 @@ export const AgentThreadView: React.FC<AgentThreadViewProps> = ({
             </div>
 
             <div>
-              {liveRunId && !isBtwMode ? (
+              {(activeRun?.run_id || liveRunId) && !isBtwMode ? (
                 <button
                   className="send-circle-btn"
                   title="停止当前生成"
-                  onClick={() => onStopRun(liveRunId)}
+                  onClick={() => onStopRun((activeRun?.run_id || liveRunId)!)}
                 >
                   <Square size={12} fill="currentColor" />
                 </button>

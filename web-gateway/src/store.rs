@@ -71,6 +71,8 @@ pub struct StudioMessageRecord {
     pub pending_approvals: Value,
     pub step_reward: f64,
     pub token_usage: Value,
+    #[serde(default)]
+    pub timeline_segments: Value,
     pub is_compacted: bool,
     pub created_at: String,
 }
@@ -213,6 +215,15 @@ impl StudioStore {
         let _ = conn.execute("ALTER TABLE bunny_tasks ADD COLUMN conversation_id TEXT", []);
         let _ = conn.execute(
             "ALTER TABLE trajectory_step_rewards ADD COLUMN space_id INTEGER NOT NULL DEFAULT 1",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE studio_messages ADD COLUMN timeline_segments_json TEXT NOT NULL DEFAULT '[]'",
+            [],
+        );
+        // Reap any orphaned in-flight subagent tasks from an unclean previous process exit
+        let _ = conn.execute(
+            "UPDATE bunny_tasks SET status = 'cancelled', report_excerpt = COALESCE(report_excerpt, '进程重启已回收旧运行状态') WHERE status IN ('running', 'verifying')",
             [],
         );
 
@@ -589,6 +600,13 @@ camera((0.52, -0.58, 0.38), (0, 0, 0.15), fov=38)"##,
         };
         let script = initial_script.filter(|s| !s.trim().is_empty()).unwrap_or(default_code);
 
+        // Inherit the user's most recently configured routing policy so new projects keep their active model channel!
+        let inherited_policy = self
+            .list_spaces()
+            .ok()
+            .and_then(|list| list.first().map(|s| s.id))
+            .and_then(|prev_sid| self.get_routing_policy(prev_sid).ok());
+
         let space_id = {
             let guard = self.conn.lock().unwrap();
             guard
@@ -600,10 +618,8 @@ camera((0.52, -0.58, 0.38), (0, 0, 0.15), fov=38)"##,
                 .map_err(|e| format!("Create space failed: {e}"))?;
             let sid = guard.last_insert_rowid();
 
-            let default_policy = DynamicRoutingPolicy {
-                space_id: sid,
-                ..Default::default()
-            };
+            let mut default_policy = inherited_policy.unwrap_or_default();
+            default_policy.space_id = sid;
             let matrix_json = serde_json::to_string(&default_policy.matrix).unwrap_or_default();
             guard
                 .execute(
@@ -1100,14 +1116,53 @@ camera((0.52, -0.58, 0.38), (0, 0, 0.15), fov=38)"##,
         step_reward: f64,
         token_usage: &Value,
     ) -> Result<i64, String> {
+        self.append_studio_message_with_timeline(
+            conversation_id,
+            space_id,
+            role,
+            agent_name,
+            model_used,
+            regime_used,
+            thinking_text,
+            content_text,
+            tool_calls,
+            subagent_runs,
+            verifier_report,
+            pending_approvals,
+            step_reward,
+            token_usage,
+            &json!([]),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_studio_message_with_timeline(
+        &self,
+        conversation_id: &str,
+        space_id: i64,
+        role: &str,
+        agent_name: &str,
+        model_used: &str,
+        regime_used: &str,
+        thinking_text: &str,
+        content_text: &str,
+        tool_calls: &Value,
+        subagent_runs: &Value,
+        verifier_report: Option<&Value>,
+        pending_approvals: &Value,
+        step_reward: f64,
+        token_usage: &Value,
+        timeline_segments: &Value,
+    ) -> Result<i64, String> {
         let guard = self.conn.lock().unwrap();
         guard
             .execute(
                 "INSERT INTO studio_messages (
                     conversation_id, space_id, role, agent_name, model_used, regime_used,
                     thinking_text, content_text, tool_calls_json, subagent_runs_json,
-                    verifier_report_json, pending_approvals_json, step_reward, token_usage_json
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                    verifier_report_json, pending_approvals_json, step_reward, token_usage_json,
+                    timeline_segments_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 params![
                     conversation_id,
                     space_id,
@@ -1123,6 +1178,7 @@ camera((0.52, -0.58, 0.38), (0, 0, 0.15), fov=38)"##,
                     pending_approvals.to_string(),
                     step_reward,
                     token_usage.to_string(),
+                    timeline_segments.to_string(),
                 ],
             )
             .map_err(|e| e.to_string())?;
@@ -1144,13 +1200,13 @@ camera((0.52, -0.58, 0.38), (0, 0, 0.15), fov=38)"##,
             "SELECT id, conversation_id, space_id, role, agent_name, model_used, regime_used,
                     thinking_text, content_text, tool_calls_json, subagent_runs_json,
                     verifier_report_json, pending_approvals_json, step_reward, token_usage_json,
-                    is_compacted, created_at
+                    is_compacted, created_at, timeline_segments_json
              FROM studio_messages WHERE conversation_id = ?1 ORDER BY id ASC"
         } else {
             "SELECT id, conversation_id, space_id, role, agent_name, model_used, regime_used,
                     thinking_text, content_text, tool_calls_json, subagent_runs_json,
                     verifier_report_json, pending_approvals_json, step_reward, token_usage_json,
-                    is_compacted, created_at
+                    is_compacted, created_at, timeline_segments_json
              FROM studio_messages WHERE conversation_id = ?1 AND is_compacted = 0 ORDER BY id ASC"
         };
         let mut stmt = guard.prepare(sql).map_err(|e| e.to_string())?;
@@ -1161,6 +1217,7 @@ camera((0.52, -0.58, 0.38), (0, 0, 0.15), fov=38)"##,
                 let vr_s: Option<String> = r.get(11)?;
                 let pa_s: String = r.get(12)?;
                 let tu_s: String = r.get(14)?;
+                let tl_s: String = r.get::<_, Option<String>>(17)?.unwrap_or_else(|| "[]".into());
                 Ok(StudioMessageRecord {
                     id: r.get(0)?,
                     conversation_id: r.get(1)?,
@@ -1177,6 +1234,7 @@ camera((0.52, -0.58, 0.38), (0, 0, 0.15), fov=38)"##,
                     pending_approvals: serde_json::from_str(&pa_s).unwrap_or_else(|_| json!([])),
                     step_reward: r.get(13)?,
                     token_usage: serde_json::from_str(&tu_s).unwrap_or_else(|_| json!({})),
+                    timeline_segments: serde_json::from_str(&tl_s).unwrap_or_else(|_| json!([])),
                     is_compacted: r.get::<_, i64>(15)? != 0,
                     created_at: r.get(16)?,
                 })

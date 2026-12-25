@@ -9,18 +9,20 @@ import {
   Folder,
   FolderOpen,
   FolderPlus,
+  Loader2,
   MessageSquare,
   Moon,
   PanelLeftClose,
   Pencil,
   Plus,
+  Puzzle,
   Search,
   Settings2,
   Sun,
   Trash2,
   X,
 } from "lucide-react";
-import { ConversationRecord, SpaceSummary, SpaceView } from "../types";
+import { ConversationRecord, LiveRunSnapshot, SpaceSummary, SpaceView } from "../types";
 
 interface SidebarRailProps {
   theme: "dark" | "light";
@@ -30,9 +32,11 @@ interface SidebarRailProps {
   activeSpace: SpaceView | null;
   conversationsBySpace: Record<number, ConversationRecord[]>;
   activeConversationId: string;
+  activeRunsByConv: Record<string, LiveRunSnapshot>;
   onToggleTheme: () => void;
   onCollapse: () => void;
   onOpenSettings: (tab?: string) => void;
+  onOpenExtensions: (tab?: "skills" | "plugins" | "webxtract") => void;
   onSelectSpaceAndConversation: (spaceId: number, convId?: string) => void;
   onPrefetchConversation?: (spaceId: number, convId: string) => void;
   onCreateSpace: (title: string, cartridgeId: string) => void;
@@ -52,9 +56,11 @@ export const SidebarRail: React.FC<SidebarRailProps> = ({
   activeSpace,
   conversationsBySpace,
   activeConversationId,
+  activeRunsByConv,
   onToggleTheme,
   onCollapse,
   onOpenSettings,
+  onOpenExtensions,
   onSelectSpaceAndConversation,
   onPrefetchConversation,
   onCreateSpace,
@@ -260,6 +266,7 @@ export const SidebarRail: React.FC<SidebarRailProps> = ({
           }
 
           const isExpanded = q ? true : !!expandedSpaces[sp.id];
+          const projectHasRunning = allThreads.some((t) => Boolean(activeRunsByConv[t.id]));
 
           return (
             <div
@@ -417,8 +424,17 @@ export const SidebarRail: React.FC<SidebarRailProps> = ({
                         ))}
                     </>
                   ) : (
-                    <span className="domain-tag">
-                      {shortDomainLabel(sp.cartridge_id)} · {allThreads.length}
+                    <span className="domain-tag" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                      {projectHasRunning && !isExpanded && (
+                        <Loader2
+                          size={11}
+                          className="spin-icon"
+                          style={{ color: "var(--accent-blue)" }}
+                        />
+                      )}
+                      <span>
+                        {shortDomainLabel(sp.cartridge_id)} · {allThreads.length}
+                      </span>
                     </span>
                   )}
                 </div>
@@ -430,6 +446,7 @@ export const SidebarRail: React.FC<SidebarRailProps> = ({
                   {(q && !projectMatches ? filteredThreads : allThreads).map((c) => {
                     const isThreadActive =
                       isProjectActive && c.id === activeConversationId;
+                    const runSnap = activeRunsByConv[c.id];
                     return (
                       <div
                         key={c.id}
@@ -450,11 +467,20 @@ export const SidebarRail: React.FC<SidebarRailProps> = ({
                             flex: 1,
                           }}
                         >
-                          <MessageSquare
-                            size={12.5}
-                            strokeWidth={1.6}
-                            style={{ flexShrink: 0, opacity: 0.7 }}
-                          />
+                          {runSnap ? (
+                            <Loader2
+                              size={13}
+                              className="spin-icon"
+                              style={{ color: "var(--accent-blue)", flexShrink: 0 }}
+                              aria-label="会话正在运行中"
+                            />
+                          ) : (
+                            <MessageSquare
+                              size={12.5}
+                              strokeWidth={1.6}
+                              style={{ flexShrink: 0, opacity: 0.7 }}
+                            />
+                          )}
                           {editingConvId === c.id ? (
                             <input
                               className="form-input"
@@ -595,6 +621,13 @@ export const SidebarRail: React.FC<SidebarRailProps> = ({
         </button>
 
         <div style={{ display: "flex", alignItems: "center", gap: 2 }}>
+          <button
+            className="icon-btn"
+            title="Skills 技能库、插件安装与 WebXtract"
+            onClick={() => onOpenExtensions("skills")}
+          >
+            <Puzzle size={15} strokeWidth={1.7} />
+          </button>
           <button
             className="icon-btn"
             title="FastColab 与算力节点"

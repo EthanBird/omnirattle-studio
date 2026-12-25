@@ -601,11 +601,13 @@ impl TextProvider for CodexOAuthTextProvider {
         let url = self.endpoint();
 
         let timeout = request.timeout.unwrap_or_else(|| Duration::from_secs(180));
-        let client = reqwest::Client::builder()
-            .user_agent("codex_cli_rs/0.180.0-alpha.5 (Windows NT 10.0; x86_64)")
-            .timeout(timeout)
-            .build()
-            .map_err(|e| laravel::Error::msg(format!("Codex HTTP client error: {e}")))?;
+        let client = crate::web_intel::apply_resilient_proxy_policy(
+            reqwest::Client::builder()
+                .user_agent("codex_cli_rs/0.180.0-alpha.5 (Windows NT 10.0; x86_64)")
+                .timeout(timeout),
+        )
+        .build()
+        .map_err(|e| laravel::Error::msg(format!("Codex HTTP client error: {e}")))?;
 
         let mut candidate_models = vec![request.model.clone()];
         for fallback_m in ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6-luna", "gpt-5.6-terra"] {
@@ -620,24 +622,38 @@ impl TextProvider for CodexOAuthTextProvider {
 
         for cand_model in &candidate_models {
             let body = self.build_responses_payload(request, Some(cand_model));
-            let mut req = client
-                .post(&url)
-                .bearer_auth(&bearer)
-                .header("Accept", "text/event-stream")
-                .header("Content-Type", "application/json")
-                .header("originator", "codex_cli_rs")
-                .header("version", "0.180.0-alpha.5");
-            if let Some(acct) = &account_id {
-                if !acct.trim().is_empty() {
+            let mut send_res = None;
+            let mut send_err = None;
+            for attempt in 0..3u64 {
+                if attempt > 0 {
+                    tokio::time::sleep(Duration::from_millis(250 * attempt)).await;
+                }
+                let mut req = client
+                    .post(&url)
+                    .bearer_auth(&bearer)
+                    .header("Accept", "text/event-stream")
+                    .header("Content-Type", "application/json")
+                    .header("originator", "codex_cli_rs")
+                    .header("version", "0.180.0-alpha.5");
+                if let Some(acct) = &account_id
+                    && !acct.trim().is_empty()
+                {
                     req = req.header("ChatGPT-Account-Id", acct);
                 }
+                match req.json(&body).send().await {
+                    Ok(r) => {
+                        send_res = Some(r);
+                        break;
+                    }
+                    Err(e) => send_err = Some(e),
+                }
             }
-
-            let resp = req
-                .json(&body)
-                .send()
-                .await
-                .map_err(|e| laravel::Error::msg(format!("Codex HTTP request failed: {e}")))?;
+            let resp = send_res.ok_or_else(|| {
+                laravel::Error::msg(format!(
+                    "Codex HTTP request failed: {}",
+                    send_err.map(|e| e.to_string()).unwrap_or_default()
+                ))
+            })?;
 
             if resp.status().is_success() {
                 resolved_model = cand_model.clone();

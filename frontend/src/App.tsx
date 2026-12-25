@@ -9,6 +9,7 @@ import {
 } from "./api/client";
 import { AgentThreadView } from "./components/AgentThreadView";
 import { ArtifactStudioDrawer } from "./components/ArtifactStudioDrawer";
+import { ExtensionsModal } from "./components/ExtensionsModal";
 import { SettingsModal } from "./components/SettingsModal";
 import { SidebarRail } from "./components/SidebarRail";
 import {
@@ -17,15 +18,19 @@ import {
   DetectedLocalCliAuth,
   FastColabStatusReport,
   IncrementalTransportTelemetry,
+  LiveRunSnapshot,
   MiniAppRecord,
+  PluginManifest,
   ProviderCatalogEntry,
   ProviderSummary,
   RoutingPolicyState,
+  SkillSummary,
   SpaceSummary,
   SpaceView,
   StudioMessageRecord,
   ToastNotice,
   ToolCallTrace,
+  TurnTimelineSegment,
 } from "./types";
 
 export default function App() {
@@ -48,6 +53,9 @@ export default function App() {
   });
   const [isDraggingSplit, setIsDraggingSplit] = useState(false);
   const [settingsTab, setSettingsTab] = useState<string | null>(null);
+  const [extensionsTab, setExtensionsTab] = useState<
+    "skills" | "plugins" | "webxtract" | null
+  >(null);
   const [toasts, setToasts] = useState<ToastNotice[]>([]);
 
   // Domain Data State
@@ -61,6 +69,8 @@ export default function App() {
   const [messages, setMessages] = useState<StudioMessageRecord[]>([]);
   const [bunnyTasks, setBunnyTasks] = useState<BunnyTaskRecord[]>([]);
   const [miniApps, setMiniApps] = useState<MiniAppRecord[]>([]);
+  const [skills, setSkills] = useState<SkillSummary[]>([]);
+  const [installedPlugins, setInstalledPlugins] = useState<PluginManifest[]>([]);
   const [providers, setProviders] = useState<ProviderSummary[]>([]);
   const [providerCatalog, setProviderCatalog] = useState<ProviderCatalogEntry[]>([]);
   const [transportTelemetry, setTransportTelemetry] =
@@ -73,25 +83,25 @@ export default function App() {
   const [computeNodes, setComputeNodes] = useState<any[]>([]);
   const [colabJobs, setColabJobs] = useState<any[]>([]);
 
-  // 3D Studio & Timeline Co-Editor State
+  // 3D Studio & Choreography Timeline Co-Editor State
   const [scriptDraft, setScriptDraft] = useState("");
   const [selectedPartName, setSelectedPartName] = useState<string | null>(null);
   const [frame, setFrame] = useState(0);
   const [totalFrames, setTotalFrames] = useState(72);
+  const [playbackSpeed, setPlaybackSpeed] = useState(1);
   const [isPlaying, setIsPlaying] = useState(false);
 
-  // Live Streaming State
-  const [busy, setBusy] = useState(false);
+  // Per-Conversation Deterministic Run State Machine & Keep-Alive Snapshots (supports concurrent conversations!)
+  const [activeRunsByConv, setActiveRunsByConv] = useState<
+    Record<string, LiveRunSnapshot>
+  >({});
   const [busyMedia, setBusyMedia] = useState(false);
-  const [streamingConvId, setStreamingConvId] = useState<string | null>(null);
-  const [liveRunId, setLiveRunId] = useState<string | null>(null);
-  const [liveReasoning, setLiveReasoning] = useState("");
-  const [liveText, setLiveText] = useState("");
-  const [liveTools, setLiveTools] = useState<ToolCallTrace[]>([]);
+  const [btwBusyConvId, setBtwBusyConvId] = useState<string | null>(null);
 
   const activeSpaceIdRef = useRef<number>(1);
   const activeConvIdRef = useRef<string>("");
-  const streamingConvIdRef = useRef<string | null>(null);
+  const activeRunsRef = useRef<Record<string, LiveRunSnapshot>>({});
+  activeRunsRef.current = activeRunsByConv;
   const messagesCacheRef = useRef<Record<string, StudioMessageRecord[]>>({});
   const spaceCacheRef = useRef<Record<number, SpaceView>>({});
   const prefetchingConvsRef = useRef<Set<string>>(new Set());
@@ -145,13 +155,65 @@ export default function App() {
     };
   }, [isDraggingSplit]);
 
+  const applyActiveRunsArray = (runs: LiveRunSnapshot[]) => {
+    const map: Record<string, LiveRunSnapshot> = {};
+    for (const r of runs) {
+      if (r && r.conversation_id) {
+        map[r.conversation_id] = r;
+      }
+    }
+    setActiveRunsByConv(map);
+  };
+
+  const refreshCompletedConversation = async (convId: string, spaceId?: number) => {
+    if (!convId) return;
+    try {
+      const th = await apiGet(
+        `/api/conversations/thread?conversation_id=${encodeURIComponent(convId)}`
+      );
+      if (th?.ok && Array.isArray(th.messages)) {
+        messagesCacheRef.current[convId] = th.messages;
+        if (activeConvIdRef.current === convId) {
+          setMessages(th.messages);
+        }
+      }
+      if (spaceId && spaceId === activeSpaceIdRef.current) {
+        const sw = await apiGet(
+          `/api/spaces/switch?space_id=${spaceId}&conversation_id=${encodeURIComponent(
+            activeConvIdRef.current || convId
+          )}`
+        );
+        if (sw?.ok && sw.space) {
+          spaceCacheRef.current[sw.space.space_id] = sw.space;
+          setSpace(sw.space);
+          setScriptDraft(sw.space.primary_script || "");
+          const fm = /frames\s*=\s*(\d+)/.exec(sw.space.primary_script || "");
+          if (fm) setTotalFrames(Math.max(12, parseInt(fm[1], 10)));
+          if (Array.isArray(sw.conversations)) {
+            setConversations(sw.conversations);
+            setConversationsBySpace((prev) => ({
+              ...prev,
+              [spaceId]: sw.conversations,
+            }));
+          }
+          if (sw.bunny_tasks) setBunnyTasks(sw.bunny_tasks);
+          if (sw.colab_jobs) setColabJobs(sw.colab_jobs);
+        }
+      }
+    } catch {
+      // ignore transient error
+    }
+  };
+
   const prefetchConversationThread = async (_spaceId: number, convId: string) => {
     if (!convId || messagesCacheRef.current[convId] || prefetchingConvsRef.current.has(convId)) {
       return;
     }
     prefetchingConvsRef.current.add(convId);
     try {
-      const d = await apiGet(`/api/conversations/thread?conversation_id=${encodeURIComponent(convId)}`);
+      const d = await apiGet(
+        `/api/conversations/thread?conversation_id=${encodeURIComponent(convId)}`
+      );
       if (d?.ok && Array.isArray(d.messages)) {
         messagesCacheRef.current[convId] = d.messages;
       }
@@ -186,6 +248,12 @@ export default function App() {
         );
         if (d?.ok && Array.isArray(d.messages)) {
           messagesCacheRef.current[resolvedCid] = d.messages;
+          if (d.active_run && d.active_run.conversation_id) {
+            setActiveRunsByConv((prev) => ({
+              ...prev,
+              [d.active_run.conversation_id]: d.active_run,
+            }));
+          }
           if (switchSeqRef.current === seq && activeConvIdRef.current === resolvedCid) {
             setMessages(d.messages);
           }
@@ -273,13 +341,19 @@ export default function App() {
       if (data.conversations_by_space) {
         setConversationsBySpace(data.conversations_by_space);
       }
+      if (Array.isArray(data.active_runs)) {
+        applyActiveRunsArray(data.active_runs);
+      }
+      if (Array.isArray(data.skills)) setSkills(data.skills);
+      if (Array.isArray(data.installed_plugins)) {
+        setInstalledPlugins(data.installed_plugins);
+      }
       if (data.active_conversation_id) {
         setActiveConversationId(data.active_conversation_id);
         activeConvIdRef.current = data.active_conversation_id;
         messagesCacheRef.current[data.active_conversation_id] = data.messages || [];
       }
       setMessages(data.messages || []);
-      // Background pre-warm sibling conversations of the active project for 0ms clicks!
       const siblingList: ConversationRecord[] = data.conversations || [];
       for (const c of siblingList) {
         if (c.id !== data.active_conversation_id) {
@@ -303,162 +377,428 @@ export default function App() {
   };
 
   useEffect(() => {
-    loadBootstrap();
+    void loadBootstrap();
   }, [apiBaseUrl]);
 
-  // Cross-Origin SSE Event Stream from Headless Rust Agent Server
+  // Resilient SSE Event Stream + Automatic Reconnect + Keep-Alive Heartbeat Watchdog
   useEffect(() => {
-    const es = openAgentEventStream();
-    es.onopen = () => setApiConnected(true);
-    es.onerror = () => setApiConnected(false);
+    let es: EventSource | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let closedByCleanup = false;
 
-    es.addEventListener("studio_event", (raw: MessageEvent) => {
-      try {
-        const ev = JSON.parse(raw.data);
-        const evKind = ev.event || ev.event_type;
-        if (
-          (evKind === "agent_transport_telemetry" ||
-            evKind === "agent.transport_telemetry") &&
-          ev.payload
-        ) {
-          setTransportTelemetry(ev.payload);
-          return;
+    const connectSse = () => {
+      if (closedByCleanup) return;
+      es = openAgentEventStream();
+      es.onopen = () => setApiConnected(true);
+      es.onerror = () => {
+        setApiConnected(false);
+        try {
+          es?.close();
+        } catch {
+          // ignore
         }
-        if (
-          evKind === "fastcolab_auth_completed" ||
-          evKind === "fastcolab.auth_completed"
-        ) {
-          pushToast("success", "FastColab Google OAuth 授权登录已完成");
-          loadBootstrap(activeSpaceIdRef.current, activeConvIdRef.current);
-          return;
+        if (!closedByCleanup && !reconnectTimer) {
+          reconnectTimer = setTimeout(() => {
+            reconnectTimer = null;
+            connectSse();
+          }, 2200);
         }
-        switch (evKind) {
-          case "run_started":
-            if (
-              ev.space_id === activeSpaceIdRef.current &&
-              (!ev.conversation_id ||
-                ev.conversation_id === activeConvIdRef.current ||
-                ev.conversation_id === streamingConvIdRef.current)
-            ) {
-              setLiveRunId(ev.run_id);
-              setLiveReasoning("");
-              setLiveText("");
-              setLiveTools([]);
-            }
-            break;
-          case "reasoning_delta":
-            if (ev.conversation_id === activeConvIdRef.current) {
-              setLiveReasoning((p) => p + ev.delta);
-            }
-            break;
-          case "text_delta":
-            if (ev.conversation_id === activeConvIdRef.current) {
-              setLiveText((p) => p + ev.delta);
-            }
-            break;
-          case "tool_call_started":
-            if (ev.conversation_id === activeConvIdRef.current) {
-              setLiveTools((prev) => [
-                ...prev,
-                {
-                  id: ev.call_id,
-                  name: ev.tool_name,
-                  arguments: ev.arguments,
-                  status: "running",
-                },
-              ]);
-            }
-            break;
-          case "tool_progress":
-            if (ev.conversation_id === activeConvIdRef.current) {
-              setLiveTools((prev) =>
-                prev.map((t) =>
-                  t.id === ev.call_id ? { ...t, progress: ev.message } : t
-                )
-              );
-            }
-            break;
-          case "tool_call_finished":
-            if (ev.conversation_id === activeConvIdRef.current) {
-              setLiveTools((prev) =>
-                prev.map((t) =>
-                  t.id === ev.call_id
-                    ? {
-                        ...t,
-                        status: ev.failed ? "failed" : "completed",
-                        output_preview: ev.output_preview,
-                      }
-                    : t
-                )
-              );
-            }
-            break;
-          case "scene_artifact_updated":
-            if (ev.space_id === activeSpaceIdRef.current) {
-              setArtifactOpen(true);
-              setSpace((prev) => {
-                if (!prev) return prev;
-                const nextSpace = {
+      };
+
+      es.addEventListener("studio_event", (raw: MessageEvent) => {
+        try {
+          const ev = JSON.parse(raw.data);
+          const evKind = ev.event || ev.event_type;
+          if (
+            (evKind === "agent_transport_telemetry" ||
+              evKind === "agent.transport_telemetry") &&
+            ev.payload
+          ) {
+            setTransportTelemetry(ev.payload);
+            return;
+          }
+          if (
+            evKind === "fastcolab_auth_completed" ||
+            evKind === "fastcolab.auth_completed"
+          ) {
+            pushToast("success", "FastColab Google OAuth 授权登录已完成");
+            void loadBootstrap(activeSpaceIdRef.current, activeConvIdRef.current);
+            return;
+          }
+
+          switch (evKind) {
+            case "active_runs_snapshot":
+              if (Array.isArray(ev.runs)) {
+                applyActiveRunsArray(ev.runs);
+              }
+              break;
+
+            case "run_started":
+              if (ev.conversation_id) {
+                const now = Date.now();
+                setActiveRunsByConv((prev) => ({
                   ...prev,
-                  potential_score: ev.phi_total,
-                  watertight_ok: ev.watertight_ok,
-                  compact_observation: ev.compact_observation,
-                  glb_url: ev.glb_url ?? prev.glb_url,
-                  preview_url: ev.preview_url ?? prev.preview_url,
-                };
-                spaceCacheRef.current[nextSpace.space_id] = nextSpace;
-                return nextSpace;
-              });
-            }
-            break;
-          case "subagent_task_updated":
-            if (ev.space_id === activeSpaceIdRef.current && ev.task) {
-              setBunnyTasks((prev) => [
-                ev.task,
-                ...prev.filter((x) => x.id !== ev.task.id),
-              ]);
-            }
-            break;
-          case "run_finished":
-          case "run_error":
-          case "approval_paused":
-          case "setup_required":
-            if (ev.conversation_id && ev.conversation_id === activeConvIdRef.current) {
-              // Resilient SSE sync: ensures long multi-subagent runs update immediately even if an intermediate HTTP proxy timed out
-              void apiGet(
-                `/api/conversations/thread?conversation_id=${encodeURIComponent(ev.conversation_id)}`
-              ).then((th) => {
-                if (th?.ok && Array.isArray(th.messages)) {
-                  messagesCacheRef.current[ev.conversation_id] = th.messages;
-                  if (activeConvIdRef.current === ev.conversation_id) {
-                    setMessages(th.messages);
-                    setLiveRunId(null);
-                    setStreamingConvId(null);
-                    setBusy(false);
+                  [ev.conversation_id]: {
+                    run_id: ev.run_id,
+                    space_id: ev.space_id,
+                    conversation_id: ev.conversation_id,
+                    phase: "planning",
+                    phase_label: "规划上下文",
+                    phase_detail: "正在规划推理步骤",
+                    step_index: 0,
+                    model_used: ev.model_used || "",
+                    regime_used: ev.regime_used || "Auto",
+                    started_at_ms: prev[ev.conversation_id]?.started_at_ms || now,
+                    last_activity_ms: now,
+                    last_heartbeat_ms: now,
+                    elapsed_ms: 0,
+                    heartbeat_seq: 0,
+                    segments: prev[ev.conversation_id]?.segments || [],
+                    live_text: prev[ev.conversation_id]?.live_text || "",
+                  },
+                }));
+              }
+              break;
+
+            case "run_phase_changed":
+              if (ev.conversation_id) {
+                setActiveRunsByConv((prev) => {
+                  const cur = prev[ev.conversation_id];
+                  if (!cur) return prev;
+                  const sealedSegs: TurnTimelineSegment[] =
+                    ev.phase !== "reasoning"
+                      ? cur.segments.map((s) =>
+                          s.kind === "thinking" ? { ...s, finished: true } : s
+                        )
+                      : cur.segments;
+                  return {
+                    ...prev,
+                    [ev.conversation_id]: {
+                      ...cur,
+                      phase: ev.phase,
+                      phase_label: ev.phase_label || cur.phase_label,
+                      phase_detail: ev.phase_detail || cur.phase_detail,
+                      step_index: ev.step_index ?? cur.step_index,
+                      last_activity_ms: Date.now(),
+                      segments: sealedSegs,
+                    },
+                  };
+                });
+              }
+              break;
+
+            case "run_heartbeat":
+              if (ev.conversation_id) {
+                setActiveRunsByConv((prev) => {
+                  const cur = prev[ev.conversation_id];
+                  const base: LiveRunSnapshot = cur || {
+                    run_id: ev.run_id,
+                    space_id: ev.space_id,
+                    conversation_id: ev.conversation_id,
+                    phase: ev.phase || "reasoning",
+                    phase_label: ev.phase_label || "运行中",
+                    phase_detail: ev.phase_detail || "运行中",
+                    step_index: ev.step_index || 0,
+                    model_used: "",
+                    regime_used: "Auto",
+                    started_at_ms: Date.now() - (ev.elapsed_ms || 0),
+                    last_activity_ms: Date.now(),
+                    last_heartbeat_ms: Date.now(),
+                    elapsed_ms: ev.elapsed_ms || 0,
+                    heartbeat_seq: ev.heartbeat_seq || 1,
+                    segments: [],
+                    live_text: "",
+                  };
+                  return {
+                    ...prev,
+                    [ev.conversation_id]: {
+                      ...base,
+                      phase: ev.phase || base.phase,
+                      phase_label: ev.phase_label || base.phase_label,
+                      phase_detail: ev.phase_detail || base.phase_detail,
+                      step_index: ev.step_index ?? base.step_index,
+                      elapsed_ms: ev.elapsed_ms ?? base.elapsed_ms,
+                      heartbeat_seq: ev.heartbeat_seq ?? base.heartbeat_seq,
+                      last_heartbeat_ms: Date.now(),
+                    },
+                  };
+                });
+              }
+              break;
+
+            case "reasoning_delta":
+              if (ev.conversation_id) {
+                setActiveRunsByConv((prev) => {
+                  const now = Date.now();
+                  const cur: LiveRunSnapshot = prev[ev.conversation_id] || {
+                    run_id: ev.run_id,
+                    space_id: activeSpaceIdRef.current,
+                    conversation_id: ev.conversation_id,
+                    phase: "reasoning",
+                    phase_label: "深度思考中",
+                    phase_detail: "深度思考中",
+                    step_index: ev.step_index || 0,
+                    model_used: "",
+                    regime_used: "Auto",
+                    started_at_ms: now,
+                    last_activity_ms: now,
+                    last_heartbeat_ms: now,
+                    elapsed_ms: 0,
+                    heartbeat_seq: 0,
+                    segments: [],
+                    live_text: "",
+                  };
+                  const segId = ev.segment_id || `think_${ev.step_index || 0}`;
+                  const nextSegs = [...cur.segments];
+                  const lastSeg = nextSegs[nextSegs.length - 1];
+                  if (
+                    lastSeg &&
+                    lastSeg.kind === "thinking" &&
+                    !lastSeg.finished &&
+                    lastSeg.segment_id === segId
+                  ) {
+                    nextSegs[nextSegs.length - 1] = {
+                      ...lastSeg,
+                      text: lastSeg.text + ev.delta,
+                    };
+                  } else {
+                    // Seal any earlier thinking segments and start a brand-new interleaved thinking segment!
+                    for (let i = 0; i < nextSegs.length; i++) {
+                      const s = nextSegs[i];
+                      if (s.kind === "thinking" && !s.finished) {
+                        nextSegs[i] = { ...s, finished: true };
+                      }
+                    }
+                    nextSegs.push({
+                      kind: "thinking",
+                      segment_id: segId,
+                      step_index: ev.step_index ?? 0,
+                      text: ev.delta,
+                      finished: false,
+                    });
                   }
+                  return {
+                    ...prev,
+                    [ev.conversation_id]: {
+                      ...cur,
+                      phase: "reasoning",
+                      phase_label: "深度思考中",
+                      last_activity_ms: now,
+                      segments: nextSegs,
+                    },
+                  };
+                });
+              }
+              break;
+
+            case "tool_call_started":
+              if (ev.conversation_id) {
+                setActiveRunsByConv((prev) => {
+                  const now = Date.now();
+                  const cur = prev[ev.conversation_id];
+                  if (!cur) return prev;
+                  const sealed = cur.segments.map((s) =>
+                    s.kind === "thinking" ? { ...s, finished: true } : s
+                  );
+                  sealed.push({
+                    kind: "tool",
+                    id: ev.call_id,
+                    name: ev.tool_name,
+                    arguments: ev.arguments,
+                    status: "running",
+                  });
+                  return {
+                    ...prev,
+                    [ev.conversation_id]: {
+                      ...cur,
+                      phase: "executing_tools",
+                      phase_label: "执行工具中",
+                      phase_detail: `执行 ${ev.tool_name}`,
+                      last_activity_ms: now,
+                      segments: sealed,
+                    },
+                  };
+                });
+              }
+              break;
+
+            case "tool_progress":
+              if (ev.conversation_id) {
+                setActiveRunsByConv((prev) => {
+                  const cur = prev[ev.conversation_id];
+                  if (!cur) return prev;
+                  const nextSegs = cur.segments.map((s) =>
+                    s.kind === "tool" && s.id === ev.call_id
+                      ? { ...s, progress: ev.message }
+                      : s
+                  );
+                  return {
+                    ...prev,
+                    [ev.conversation_id]: {
+                      ...cur,
+                      last_activity_ms: Date.now(),
+                      segments: nextSegs,
+                    },
+                  };
+                });
+              }
+              break;
+
+            case "tool_call_finished":
+              if (ev.conversation_id) {
+                setActiveRunsByConv((prev) => {
+                  const cur = prev[ev.conversation_id];
+                  if (!cur) return prev;
+                  const nextSegs = cur.segments.map((s) =>
+                    s.kind === "tool" && s.id === ev.call_id
+                      ? {
+                          ...s,
+                          status: ev.failed ? "failed" : "completed",
+                          output_preview: ev.output_preview,
+                        }
+                      : s
+                  );
+                  return {
+                    ...prev,
+                    [ev.conversation_id]: {
+                      ...cur,
+                      last_activity_ms: Date.now(),
+                      segments: nextSegs,
+                    },
+                  };
+                });
+              }
+              break;
+
+            case "text_delta":
+              if (ev.conversation_id) {
+                setActiveRunsByConv((prev) => {
+                  const cur = prev[ev.conversation_id];
+                  if (!cur) return prev;
+                  const sealed = cur.segments.map((s) =>
+                    s.kind === "thinking" ? { ...s, finished: true } : s
+                  );
+                  return {
+                    ...prev,
+                    [ev.conversation_id]: {
+                      ...cur,
+                      last_activity_ms: Date.now(),
+                      segments: sealed,
+                      live_text: cur.live_text + ev.delta,
+                    },
+                  };
+                });
+              }
+              break;
+
+            case "scene_artifact_updated":
+              if (ev.space_id === activeSpaceIdRef.current) {
+                setArtifactOpen(true);
+                setSpace((prev) => {
+                  if (!prev) return prev;
+                  const nextSpace = {
+                    ...prev,
+                    potential_score: ev.phi_total,
+                    watertight_ok: ev.watertight_ok,
+                    compact_observation: ev.compact_observation,
+                    glb_url: ev.glb_url ?? prev.glb_url,
+                    preview_url: ev.preview_url ?? prev.preview_url,
+                  };
+                  spaceCacheRef.current[nextSpace.space_id] = nextSpace;
+                  return nextSpace;
+                });
+              }
+              break;
+
+            case "subagent_task_updated":
+              if (ev.space_id === activeSpaceIdRef.current && ev.task) {
+                setBunnyTasks((prev) => [
+                  ev.task,
+                  ...prev.filter((x) => x.id !== ev.task.id),
+                ]);
+              }
+              break;
+
+            case "run_finished":
+            case "run_error":
+            case "approval_paused":
+            case "setup_required":
+              if (ev.conversation_id) {
+                if (evKind === "run_error" && ev.error) {
+                  pushToast("error", `执行异常: ${ev.error}`);
                 }
-              });
-            } else if (ev.conversation_id && ev.conversation_id !== activeConvIdRef.current) {
-              delete messagesCacheRef.current[ev.conversation_id];
-              void prefetchConversationThread(ev.space_id || activeSpaceIdRef.current, ev.conversation_id);
-            }
-            break;
+                setActiveRunsByConv((prev) => {
+                  const copy = { ...prev };
+                  delete copy[ev.conversation_id];
+                  return copy;
+                });
+                void refreshCompletedConversation(
+                  ev.conversation_id,
+                  ev.space_id || activeSpaceIdRef.current
+                );
+              }
+              break;
+          }
+        } catch {
+          // ignore keepalive frame
+        }
+      });
+    };
+
+    connectSse();
+
+    return () => {
+      closedByCleanup = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      es?.close();
+    };
+  }, [apiBaseUrl]);
+
+  // Keep-Alive Polling Watchdog: If any conversation is running and SSE missed a heartbeat > 5s (e.g. Wi-Fi/proxy blip),
+  // reconcile against `/api/agent/runs/active` and auto-sync completed threads!
+  useEffect(() => {
+    const runningIds = Object.keys(activeRunsByConv);
+    if (runningIds.length === 0) return;
+
+    const timer = setInterval(async () => {
+      const now = Date.now();
+      const anyStale = Object.values(activeRunsRef.current).some(
+        (r) => now - (r.last_heartbeat_ms || r.started_at_ms) > 5000
+      );
+      if (!anyStale) return;
+
+      try {
+        const res = await apiGet("/api/agent/runs/active");
+        if (!res?.ok || !Array.isArray(res.runs)) return;
+        const prevConvs = Object.keys(activeRunsRef.current);
+        const serverMap: Record<string, LiveRunSnapshot> = {};
+        for (const sr of res.runs as LiveRunSnapshot[]) {
+          serverMap[sr.conversation_id] = { ...sr, last_heartbeat_ms: Date.now() };
+        }
+        setActiveRunsByConv(serverMap);
+
+        for (const cid of prevConvs) {
+          if (!serverMap[cid]) {
+            void refreshCompletedConversation(cid, activeSpaceIdRef.current);
+          }
         }
       } catch {
-        // ignore keepalive
+        // retry next tick
       }
-    });
+    }, 3000);
 
-    return () => es.close();
-  }, [apiBaseUrl]);
+    return () => clearInterval(timer);
+  }, [Object.keys(activeRunsByConv).join(",")]);
 
   useEffect(() => {
     if (!isPlaying) return;
+    const fps = space?.choreography?.fps || 24;
+    const intervalMs = Math.max(16, Math.round(1000 / (fps * playbackSpeed)));
     const timer = setInterval(() => {
       setFrame((f) => (f + 1) % (totalFrames + 1));
-    }, 1000 / 24);
+    }, intervalMs);
     return () => clearInterval(timer);
-  }, [isPlaying, totalFrames]);
+  }, [isPlaying, totalFrames, playbackSpeed, space?.choreography?.fps]);
 
   // ==================== Actions ====================
 
@@ -483,6 +823,7 @@ export default function App() {
       content_text: isBtw ? `[侧边提问 /btw] ${prompt}` : displayText,
       tool_calls: [],
       subagent_runs: [],
+      timeline_segments: [],
       verifier_report: null,
       pending_approvals: [],
       step_reward: 0,
@@ -500,9 +841,7 @@ export default function App() {
     });
 
     if (isBtw) {
-      setBusy(true);
-      streamingConvIdRef.current = targetConvId;
-      setStreamingConvId(targetConvId);
+      setBtwBusyConvId(targetConvId);
       try {
         const data = await apiPost("/api/agent/btw", {
           space_id: targetSpaceId,
@@ -510,30 +849,39 @@ export default function App() {
           question: prompt,
         });
         if (!data.ok && data.error) pushToast("error", data.error);
-        const th = await apiGet(
-          `/api/conversations/thread?conversation_id=${encodeURIComponent(targetConvId)}`
-        );
-        if (th?.ok && Array.isArray(th.messages)) {
-          messagesCacheRef.current[targetConvId] = th.messages;
-          if (activeConvIdRef.current === targetConvId) {
-            setMessages(th.messages);
-          }
-        }
+        await refreshCompletedConversation(targetConvId, targetSpaceId);
       } finally {
-        streamingConvIdRef.current = null;
-        setStreamingConvId(null);
-        setBusy(false);
+        setBtwBusyConvId(null);
       }
       return;
     }
 
-    setBusy(true);
-    streamingConvIdRef.current = targetConvId;
-    setStreamingConvId(targetConvId);
-    setLiveReasoning("");
-    setLiveText("");
-    setLiveTools([]);
+    // 2. Optimistically register `Queued` state for THIS conversation (0 ms title spinner!)
+    const now = Date.now();
+    const optimisticRunId = `pending_${now}`;
+    setActiveRunsByConv((prev) => ({
+      ...prev,
+      [targetConvId]: {
+        run_id: optimisticRunId,
+        space_id: targetSpaceId,
+        conversation_id: targetConvId,
+        phase: "queued",
+        phase_label: "排队就绪",
+        phase_detail: "正在启动多智能体回路",
+        step_index: 0,
+        model_used: policy?.matrix?.director_coordinator?.model_id || "",
+        regime_used: "Auto",
+        started_at_ms: now,
+        last_activity_ms: now,
+        last_heartbeat_ms: now,
+        elapsed_ms: 0,
+        heartbeat_seq: 0,
+        segments: [],
+        live_text: "",
+      },
+    }));
 
+    // 3. Non-blocking `async_dispatch: true` submission (<5 ms HTTP response; immune to 5-min proxy timeouts!)
     try {
       const data = await apiPost("/api/agent/run", {
         space_id: targetSpaceId,
@@ -542,14 +890,33 @@ export default function App() {
         prompt,
         current_script: scriptDraft,
         target_part: selectedPartName,
+        async_dispatch: true,
       });
-      const resolvedConvId = data.conversation_id || targetConvId;
-      if (data.space) {
-        spaceCacheRef.current[data.space.space_id] = data.space;
-        if (activeSpaceIdRef.current === data.space.space_id) {
-          setSpace(data.space);
-          setScriptDraft(data.space.primary_script || "");
-        }
+
+      if (!data?.ok) {
+        setActiveRunsByConv((prev) => {
+          const copy = { ...prev };
+          delete copy[targetConvId];
+          return copy;
+        });
+        if (data?.error) pushToast("error", data.error);
+        return;
+      }
+
+      const resolvedCid = data.conversation_id || targetConvId;
+      if (data.run_id) {
+        setActiveRunsByConv((prev) => {
+          const existing = prev[resolvedCid] || prev[targetConvId];
+          if (!existing) return prev;
+          return {
+            ...prev,
+            [resolvedCid]: {
+              ...existing,
+              run_id: data.run_id,
+              conversation_id: resolvedCid,
+            },
+          };
+        });
       }
       if (data.conversations && activeSpaceIdRef.current === targetSpaceId) {
         setConversations(data.conversations);
@@ -557,25 +924,13 @@ export default function App() {
       if (data.conversations_by_space) {
         setConversationsBySpace(data.conversations_by_space);
       }
-      if (Array.isArray(data.messages)) {
-        messagesCacheRef.current[resolvedConvId] = data.messages;
-        if (activeConvIdRef.current === resolvedConvId) {
-          setMessages(data.messages);
-        }
-      }
-      if (data.colab_jobs) setColabJobs(data.colab_jobs);
-      if (data.bunny_tasks) setBunnyTasks(data.bunny_tasks);
-      if (!data.ok && data.error) pushToast("error", data.error);
     } catch (err: any) {
+      setActiveRunsByConv((prev) => {
+        const copy = { ...prev };
+        delete copy[targetConvId];
+        return copy;
+      });
       pushToast("error", `请求发送失败: ${err?.message || err}`);
-    } finally {
-      setLiveRunId(null);
-      setLiveReasoning("");
-      setLiveText("");
-      setLiveTools([]);
-      streamingConvIdRef.current = null;
-      setStreamingConvId(null);
-      setBusy(false);
     }
   };
 
@@ -614,6 +969,8 @@ export default function App() {
       });
       if (data.space) {
         setSpace(data.space);
+        const fm = /frames\s*=\s*(\d+)/.exec(data.space.primary_script || "");
+        if (fm) setTotalFrames(Math.max(12, parseInt(fm[1], 10)));
         pushToast(
           data.space.watertight_ok ? "success" : "info",
           data.space.watertight_ok
@@ -627,6 +984,9 @@ export default function App() {
   };
 
   const activeConv = conversations.find((c) => c.id === activeConversationId);
+  const activeRunForCurrentConv = activeRunsByConv[activeConversationId] || null;
+  const isCurrentConvBusy =
+    Boolean(activeRunForCurrentConv) || btwBusyConvId === activeConversationId;
   const activeTasksCount = bunnyTasks.filter(
     (t) => t.status === "running" || t.status === "verifying"
   ).length;
@@ -670,9 +1030,11 @@ export default function App() {
           activeSpace={space}
           conversationsBySpace={conversationsBySpace}
           activeConversationId={activeConversationId}
+          activeRunsByConv={activeRunsByConv}
           onToggleTheme={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
           onCollapse={() => setSidebarCollapsed(true)}
           onOpenSettings={(tab) => setSettingsTab(tab || "models")}
+          onOpenExtensions={(tab) => setExtensionsTab(tab || "skills")}
           onSelectSpaceAndConversation={(sid, cid) => {
             void selectSpaceAndConversationFast(sid, cid);
           }}
@@ -684,14 +1046,14 @@ export default function App() {
             if (d.ok && d.space) {
               pushToast("success", `已创建项目「${title}」`);
               setArtifactOpen(true);
-              loadBootstrap(d.space.space_id);
+              void loadBootstrap(d.space.space_id);
             }
           }}
           onDuplicateSpace={async (space_id) => {
             const d = await apiPost("/api/spaces/duplicate", { space_id });
             if (d.ok && d.space) {
               pushToast("success", `已克隆项目「${d.space.title}」`);
-              loadBootstrap(d.space.space_id);
+              void loadBootstrap(d.space.space_id);
             }
           }}
           onRenameSpace={async (space_id, title) => {
@@ -707,7 +1069,7 @@ export default function App() {
             delete spaceCacheRef.current[space_id];
             await apiPost("/api/spaces/delete", { space_id });
             pushToast("info", "项目已删除");
-            loadBootstrap();
+            void loadBootstrap();
           }}
           onCreateConversationInSpace={handleCreateConversationInSpace}
           onRenameConversation={async (conversation_id, title) => {
@@ -776,24 +1138,26 @@ export default function App() {
               (m) => !space || m.cartridge_id === space.cartridge_id
             )}
             activeTasksCount={activeTasksCount}
-            liveRunId={liveRunId}
-            liveReasoning={liveReasoning}
-            liveText={liveText}
-            liveTools={liveTools}
+            activeRunsByConv={activeRunsByConv}
+            activeRun={activeRunForCurrentConv}
+            skillsCount={skills.filter((s) => s.enabled).length}
+            pluginsCount={installedPlugins.filter((p) => p.enabled).length}
+            liveRunId={activeRunForCurrentConv?.run_id || null}
+            liveReasoning=""
+            liveText={activeRunForCurrentConv?.live_text || ""}
+            liveTools={[] as ToolCallTrace[]}
             selectedPartName={selectedPartName}
-            busy={busy}
-            isStreaming={
-              Boolean(busy || liveRunId) &&
-              (!streamingConvId || streamingConvId === activeConversationId)
-            }
+            busy={isCurrentConvBusy}
+            isStreaming={Boolean(activeRunForCurrentConv)}
             onExpandSidebar={() => setSidebarCollapsed(false)}
             onToggleArtifact={() => setArtifactOpen((o) => !o)}
             onOpenSettings={(tab) => setSettingsTab(tab || "models")}
+            onOpenExtensions={(tab) => setExtensionsTab(tab || "skills")}
             onSelectSpaceAndConversation={(sid, cid) => {
               void selectSpaceAndConversationFast(sid, cid);
             }}
             onCreateConversation={() => {
-              if (space) handleCreateConversationInSpace(space.space_id);
+              if (space) void handleCreateConversationInSpace(space.space_id);
             }}
             onSelectDirectorBinding={async (providerSlug, modelId) => {
               if (!policy) return;
@@ -807,7 +1171,6 @@ export default function App() {
               const nextPolicy: RoutingPolicyState = {
                 ...policy,
                 space_id: space?.space_id,
-                // Disable automatic Astra/Opus override when the user explicitly selects another primary model (e.g. DeepSeek / MiniMax / Kimi)
                 aesthetic_protection_lock: isAestheticCert
                   ? policy.aesthetic_protection_lock
                   : false,
@@ -858,7 +1221,7 @@ export default function App() {
               await handleSendPrompt(precedingPrompt, false);
             }}
             onStopRun={async (runId) => {
-              await apiPost("/api/agent/steer", { run_id: runId, action: "stop" });
+              await apiPost("/api/agent/steer", { run_id: runId, cancel: true, action: "stop" });
               pushToast("info", "已发送停止生成指令");
             }}
             onCompactConversation={async () => {
@@ -868,7 +1231,7 @@ export default function App() {
                 conversation_id: activeConversationId,
               });
               pushToast("success", "已完成早期对话压缩归档");
-              loadBootstrap(space.space_id, activeConversationId);
+              void loadBootstrap(space.space_id, activeConversationId);
             }}
             onInstantiateMiniApp={async (slug) => {
               if (!space) return;
@@ -894,7 +1257,7 @@ export default function App() {
               pushToast("success", "本机凭据已导入加密库");
               await loadBootstrap(space?.space_id, activeConversationId);
               if (retryPrompt) {
-                handleSendPrompt(retryPrompt, false);
+                void handleSendPrompt(retryPrompt, false);
               }
             }}
             onApproveToolDecision={async (
@@ -905,22 +1268,22 @@ export default function App() {
               rejectReason
             ) => {
               if (!space) return;
-              setBusy(true);
-              try {
-                const d = await apiPost("/api/agent/approve-tool", {
-                  space_id: space.space_id,
-                  conversation_id: conversationId,
-                  tool_call_id: callId,
-                  action,
-                  edited_arguments: editedArgs,
-                  reject_reason: rejectReason,
-                });
-                if (d.space) setSpace(d.space);
-                if (d.messages) setMessages(d.messages);
-                if (d.colab_jobs) setColabJobs(d.colab_jobs);
-              } finally {
-                setBusy(false);
+              const d = await apiPost("/api/agent/approve-tool", {
+                space_id: space.space_id,
+                conversation_id: conversationId,
+                tool_call_id: callId,
+                action,
+                edited_arguments: editedArgs,
+                reject_reason: rejectReason,
+              });
+              if (d.space) setSpace(d.space);
+              if (d.messages) {
+                messagesCacheRef.current[conversationId] = d.messages;
+                if (activeConvIdRef.current === conversationId) {
+                  setMessages(d.messages);
+                }
               }
+              if (d.colab_jobs) setColabJobs(d.colab_jobs);
             }}
             onNotify={pushToast}
           />
@@ -945,6 +1308,7 @@ export default function App() {
             scriptDraft={scriptDraft}
             frame={frame}
             totalFrames={totalFrames}
+            playbackSpeed={playbackSpeed}
             isPlaying={isPlaying}
             selectedPartName={selectedPartName}
             bunnyTasks={bunnyTasks}
@@ -973,6 +1337,7 @@ export default function App() {
               setIsPlaying(false);
               setFrame(f);
             }}
+            onChangePlaybackSpeed={setPlaybackSpeed}
             onLockHumanAnchor={async () => {
               const nextAnchors = [
                 ...(space.human_anchors || []),
@@ -988,7 +1353,7 @@ export default function App() {
                 human_anchors: nextAnchors,
               });
               pushToast("success", `已在第 ${frame} 帧锁定抗压缩锚点`);
-              loadBootstrap(space.space_id, activeConversationId);
+              void loadBootstrap(space.space_id, activeConversationId);
             }}
             onSelectPart={setSelectedPartName}
             onRequestContactSheet={async () => {
@@ -998,9 +1363,43 @@ export default function App() {
                   space_id: space.space_id,
                   script: scriptDraft,
                 });
-                if (d.space) {
-                  setSpace(d.space);
+                if (d?.ok && d.contact_sheet_url) {
+                  setSpace((prev) =>
+                    prev ? { ...prev, contact_sheet_url: d.contact_sheet_url } : prev
+                  );
                   pushToast("success", "2x2 四视角接触表渲染完成");
+                }
+              } finally {
+                setBusyMedia(false);
+              }
+            }}
+            onRequestFilmstrip={async () => {
+              setBusyMedia(true);
+              try {
+                const d = await apiPost("/api/studio/filmstrip", {
+                  space_id: space.space_id,
+                  script: scriptDraft,
+                  sample_count: 6,
+                });
+                if (d?.ok && d.filmstrip_url) {
+                  setSpace((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          filmstrip_url: d.filmstrip_url,
+                          choreography: d.choreography ?? prev.choreography,
+                        }
+                      : prev
+                  );
+                  const pen = d.kinematics_audit?.penetration_events ?? 0;
+                  pushToast(
+                    pen === 0 ? "success" : "info",
+                    pen === 0
+                      ? "6 帧 3x2 动画分镜条渲染完成 · 连续运动零穿模"
+                      : `动画分镜条已生成 · 检测到 ${pen} 处运动重叠提示`
+                  );
+                } else if (d?.error) {
+                  pushToast("error", d.error);
                 }
               } finally {
                 setBusyMedia(false);
@@ -1012,15 +1411,26 @@ export default function App() {
                 const d = await apiPost("/api/studio/render-local-video", {
                   space_id: space.space_id,
                   script: scriptDraft,
-                  frames: Math.min(totalFrames, 36),
-                  fps: 24,
-                  width: 512,
-                  height: 512,
+                  frames: Math.min(totalFrames, 48),
+                  fps: space.choreography?.fps || 24,
+                  size: 512,
                   spp: 16,
                 });
-                if (d.space) {
-                  setSpace(d.space);
-                  pushToast("success", "本机 GPU MP4 动画渲染完成");
+                if (d?.ok && d.media_url) {
+                  setSpace((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          anim_mp4_url:
+                            d.format === "mp4" ? d.media_url : prev.anim_mp4_url,
+                          anim_gif_url:
+                            d.format === "gif" ? d.media_url : prev.anim_gif_url,
+                        }
+                      : prev
+                  );
+                  pushToast("success", `本机 GPU ${String(d.format || "mp4").toUpperCase()} 动画渲染完成`);
+                } else if (d?.error) {
+                  pushToast("error", d.error);
                 }
               } finally {
                 setBusyMedia(false);
@@ -1031,11 +1441,11 @@ export default function App() {
               try {
                 await apiPost("/api/studio/verify", {
                   space_id: space.space_id,
-                  conversation_id: activeConversationId,
-                  user_goal: "执行当前场景四视图多模态几何与美学终审",
+                  cartridge_id: space.cartridge_id,
+                  goal: "执行当前场景四视图多模态几何与美学终审",
                 });
                 pushToast("success", "四视图零信任终审已完成");
-                loadBootstrap(space.space_id, activeConversationId);
+                void loadBootstrap(space.space_id, activeConversationId);
               } finally {
                 setBusyMedia(false);
               }
@@ -1052,12 +1462,24 @@ export default function App() {
                 pushToast("success", `已导出 .${format.toUpperCase()} 文件`);
               }
             }}
-            onRefreshSpace={() => loadBootstrap(space.space_id, activeConversationId)}
+            onRefreshSpace={() => void loadBootstrap(space.space_id, activeConversationId)}
           />
         )}
       </div>
 
-      {/* 3. Unified Preferences & Credentials Modal */}
+      {/* 3. Skills, GitHub Plugin Installer & Built-in WebXtract Hub */}
+      {extensionsTab && (
+        <ExtensionsModal
+          initialTab={extensionsTab}
+          onClose={() => {
+            setExtensionsTab(null);
+            void loadBootstrap(space?.space_id, activeConversationId);
+          }}
+          onNotify={pushToast}
+        />
+      )}
+
+      {/* 4. Unified Preferences & Credentials Modal */}
       {settingsTab && (
         <SettingsModal
           initialTab={settingsTab}
@@ -1072,7 +1494,7 @@ export default function App() {
           computeNodes={computeNodes}
           colabJobs={colabJobs}
           onClose={() => setSettingsTab(null)}
-          onRefresh={() => loadBootstrap(space?.space_id, activeConversationId)}
+          onRefresh={() => void loadBootstrap(space?.space_id, activeConversationId)}
           onReconnectApiBase={(newUrl) => setApiBase(newUrl)}
           onSavePolicy={async (next) => {
             const payload = { ...next, space_id: space?.space_id || 1 };

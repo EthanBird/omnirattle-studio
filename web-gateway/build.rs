@@ -70,6 +70,8 @@ fn main() {
     let repo_root = manifest_dir.parent().expect("workspace root");
     let frontend_dist = repo_root.join("frontend").join("dist");
     let vendor_bob = repo_root.join("vendor").join("bob");
+    let vendor_webxtract = repo_root.join("vendor").join("webxtract");
+    let builtin_skills = repo_root.join("skills");
     let fastcolab_rel = repo_root
         .join("vendor")
         .join("fastcolab")
@@ -83,6 +85,8 @@ fn main() {
 
     println!("cargo:rerun-if-changed={}", frontend_dist.display());
     println!("cargo:rerun-if-changed={}", dispatcher_py.display());
+    println!("cargo:rerun-if-changed={}", vendor_webxtract.display());
+    println!("cargo:rerun-if-changed={}", builtin_skills.display());
 
     let mut frontend_entries = Vec::new();
     if frontend_dist.exists() {
@@ -132,6 +136,29 @@ fn main() {
 
     if let Ok(c) = fs::canonicalize(&dispatcher_py) {
         runtime_entries.push(("colab_gpu_dispatcher.py".into(), false, c));
+    }
+
+    // Embed `taehnkim/webxtract` v0.0.7 zero-dependency ML DOM extractor (`~245 KB`) for single-binary mode!
+    for rel in [
+        "package.json",
+        "LICENSE",
+        "webxtract_runner.mjs",
+        "dist/index.js",
+        "dist/batch.js",
+    ] {
+        let p = vendor_webxtract.join(rel);
+        if let Ok(c) = fs::canonicalize(&p) {
+            runtime_entries.push((format!("webxtract/{rel}"), false, c));
+        }
+    }
+
+    // Embed all built-in `skills/**/SKILL.md` playbooks for single-binary mode!
+    if builtin_skills.exists() {
+        let mut sk_files = Vec::new();
+        collect_files_recursive(&builtin_skills, &builtin_skills, &mut sk_files);
+        for (rel, canon) in sk_files {
+            runtime_entries.push((format!("skills/{rel}"), false, canon));
+        }
     }
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));

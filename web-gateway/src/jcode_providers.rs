@@ -354,10 +354,11 @@ pub async fn fetch_live_provider_models(
         }
     };
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(12))
-        .build()
-        .map_err(|e| format!("HTTP client init failed: {e}"))?;
+    let client = crate::web_intel::apply_resilient_proxy_policy(
+        reqwest::Client::builder().timeout(Duration::from_secs(12)),
+    )
+    .build()
+    .map_err(|e| format!("HTTP client init failed: {e}"))?;
 
     let is_codex_oauth = auth_kind == "codex_oauth"
         || auth_kind == "oauth2_pkce"
@@ -671,13 +672,15 @@ static TRANSPORT_TELEMETRY: LazyLock<Mutex<IncrementalTransportTelemetry>> =
 /// Shared pooled SSE HTTP client with TCP keepalive and NO rigid 180s total-body kill timer
 /// (idle read liveness is enforced per SSE chunk in `drive_sse_byte_stream` instead!).
 static SSE_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
-    reqwest::Client::builder()
-        .user_agent("omnirattle-jcode-runtime/3.2")
-        .connect_timeout(Duration::from_secs(20))
-        .tcp_keepalive(Duration::from_secs(25))
-        .pool_idle_timeout(Duration::from_secs(90))
-        .build()
-        .expect("Failed building shared SSE HTTP client")
+    crate::web_intel::apply_resilient_proxy_policy(
+        reqwest::Client::builder()
+            .user_agent("omnirattle-jcode-runtime/0.4")
+            .connect_timeout(Duration::from_secs(20))
+            .tcp_keepalive(Duration::from_secs(25))
+            .pool_idle_timeout(Duration::from_secs(90)),
+    )
+    .build()
+    .expect("Failed building shared SSE HTTP client")
 });
 
 pub fn snapshot_transport_telemetry() -> IncrementalTransportTelemetry {
@@ -1198,32 +1201,49 @@ impl JcodeCompatibleTextProvider {
 
         let client = &*SSE_HTTP_CLIENT;
 
-        let send_once = |payload: &Value, is_delta: bool| {
-            let mut rb = client
-                .post(&url)
-                .header("Accept", "text/event-stream")
-                .header("Accept-Encoding", "identity")
-                .header("Cache-Control", "no-cache")
-                .header("Content-Type", "application/json");
-            if !self.auth.access_secret.trim().is_empty() {
-                rb = rb.bearer_auth(self.auth.access_secret.trim());
+        let send_with_retry = |payload: Value, is_delta: bool| {
+            let url_c = url.clone();
+            let secret_c = self.auth.access_secret.trim().to_string();
+            let sess_c = session_key.clone();
+            let affinity = self.options.session_cache_affinity;
+            let inc_mode = self.options.incremental_mode;
+            async move {
+                let mut last_err = None;
+                for attempt in 0..4u64 {
+                    if attempt > 0 {
+                        tokio::time::sleep(Duration::from_millis(250 * attempt)).await;
+                    }
+                    let mut rb = client
+                        .post(&url_c)
+                        .header("Accept", "text/event-stream")
+                        .header("Accept-Encoding", "identity")
+                        .header("Cache-Control", "no-cache")
+                        .header("Content-Type", "application/json");
+                    if !secret_c.is_empty() {
+                        rb = rb.bearer_auth(&secret_c);
+                    }
+                    if affinity {
+                        rb = rb
+                            .header("x-opencode-session", &sess_c)
+                            .header("x-session-affinity", &sess_c);
+                    }
+                    if is_delta {
+                        rb = rb.header("x-opencode-incremental", "delta");
+                    } else if inc_mode {
+                        rb = rb.header("x-opencode-incremental", "anchor");
+                    }
+                    match rb.json(&payload).send().await {
+                        Ok(r) => return Ok(r),
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                Err(last_err.unwrap())
             }
-            if self.options.session_cache_affinity {
-                rb = rb
-                    .header("x-opencode-session", &session_key)
-                    .header("x-session-affinity", &session_key);
-            }
-            if is_delta {
-                rb = rb.header("x-opencode-incremental", "delta");
-            } else if self.options.incremental_mode {
-                rb = rb.header("x-opencode-incremental", "anchor");
-            }
-            rb.json(payload).send()
         };
 
         let t0 = Instant::now();
         let (resp, used_delta, sent_bytes_len) = if let Some((ref d_body, d_len)) = delta_candidate {
-            let r = send_once(d_body, true)
+            let r = send_with_retry(d_body.clone(), true)
                 .await
                 .map_err(|e| laravel::Error::msg(format!("Incremental Responses HTTP error: {e}")))?;
             if r.status().is_success() {
@@ -1234,13 +1254,13 @@ impl JcodeCompatibleTextProvider {
                     let mut guard = INCREMENTAL_CURSORS.lock().unwrap();
                     guard.remove(&session_key);
                 }
-                let r_full = send_once(&full_body, false)
+                let r_full = send_with_retry(full_body.clone(), false)
                     .await
                     .map_err(|e| laravel::Error::msg(format!("Fallback Responses HTTP error: {e}")))?;
                 (r_full, false, full_bytes_len)
             }
         } else {
-            let r_full = send_once(&full_body, false)
+            let r_full = send_with_retry(full_body.clone(), false)
                 .await
                 .map_err(|e| laravel::Error::msg(format!("Responses HTTP error: {e}")))?;
             (r_full, false, full_bytes_len)
@@ -1352,35 +1372,55 @@ impl JcodeCompatibleTextProvider {
 
         let client = &*SSE_HTTP_CLIENT;
 
-        let mut rb = client
-            .post(&url)
-            .header("Accept", "text/event-stream")
-            .header("Accept-Encoding", "identity")
-            .header("Cache-Control", "no-cache")
-            .header("Content-Type", "application/json");
-        if !self.auth.access_secret.trim().is_empty() {
-            rb = rb.bearer_auth(self.auth.access_secret.trim());
-        }
-        if self.options.session_cache_affinity {
-            rb = rb
-                .header("x-opencode-session", &session_key)
-                .header("x-session-affinity", &session_key);
-        }
-        if self.options.incremental_mode {
-            rb = rb.header("x-opencode-incremental", "prefix-affinity");
-        }
-        if self.auth.provider_slug.eq_ignore_ascii_case("openrouter") {
-            rb = rb
-                .header("HTTP-Referer", "https://omnirattle.studio")
-                .header("X-Title", "OmniRattle Studio");
-        }
-
         let t0 = Instant::now();
-        let resp = rb
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| laravel::Error::msg(format!("{} HTTP error: {e}", self.auth.display_name)))?;
+        let mut last_send_err = None;
+        let mut resp_opt = None;
+        for attempt in 0..4u64 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(250 * attempt)).await;
+            }
+            let mut rb = client
+                .post(&url)
+                .header("Accept", "text/event-stream")
+                .header("Accept-Encoding", "identity")
+                .header("Cache-Control", "no-cache")
+                .header("Content-Type", "application/json");
+            if !self.auth.access_secret.trim().is_empty() {
+                rb = rb.bearer_auth(self.auth.access_secret.trim());
+            }
+            if self.options.session_cache_affinity {
+                rb = rb
+                    .header("x-opencode-session", &session_key)
+                    .header("x-session-affinity", &session_key);
+            }
+            if self.options.incremental_mode {
+                rb = rb.header("x-opencode-incremental", "prefix-affinity");
+            }
+            if self.auth.provider_slug.eq_ignore_ascii_case("openrouter") {
+                rb = rb
+                    .header("HTTP-Referer", "https://omnirattle.studio")
+                    .header("X-Title", "OmniRattle Studio");
+            }
+            match rb.json(&payload).send().await {
+                Ok(r) => {
+                    resp_opt = Some(r);
+                    break;
+                }
+                Err(e) => {
+                    last_send_err = Some(e);
+                }
+            }
+        }
+        let resp = match resp_opt {
+            Some(r) => r,
+            None => {
+                return Err(laravel::Error::msg(format!(
+                    "{} HTTP error: {}",
+                    self.auth.display_name,
+                    last_send_err.map(|e| e.to_string()).unwrap_or_default()
+                )));
+            }
+        };
 
         if !resp.status().is_success() {
             let status = resp.status();

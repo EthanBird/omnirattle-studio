@@ -2591,7 +2591,7 @@ dependencies = [
 
 [[package]]
 name = "omnirattle-cartridge-3d"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "blake3",
@@ -2604,7 +2604,7 @@ dependencies = [
 
 [[package]]
 name = "omnirattle-cartridge-blood"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "blake3",
@@ -2615,7 +2615,7 @@ dependencies = [
 
 [[package]]
 name = "omnirattle-cartridge-pcb"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "blake3",
@@ -2626,7 +2626,7 @@ dependencies = [
 
 [[package]]
 name = "omnirattle-cartridge-spi"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "blake3",
@@ -2638,7 +2638,7 @@ dependencies = [
 
 [[package]]
 name = "omnirattle-web-gateway"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "async-trait",

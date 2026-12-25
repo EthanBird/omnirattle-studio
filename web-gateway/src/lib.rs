@@ -8,17 +8,20 @@ pub mod jcode_providers;
 pub mod ptc_js;
 pub mod routing;
 pub mod runtime_bus;
+pub mod skills_plugins;
 pub mod store;
 pub mod token_layer;
 pub mod vault;
+pub mod web_intel;
 
 use agents::{
     StudioRuntimeState, cache_busted_artifact_url, default_workspace_root,
-    execute_btw_side_question, execute_streaming_agent_turn,
+    execute_btw_side_question, execute_streaming_agent_turn_with_run_id,
     process_colab_approval_decision, resume_paused_tool_approval,
     run_independent_multimodal_verifier,
 };
 use codex_provider::build_provider_target_with_bus;
+use futures_util::StreamExt;
 use laravel::Application;
 use laravel::ai;
 use laravel::axum::{
@@ -254,11 +257,19 @@ async fn build_space_view(
     let preview_url = cache_busted_artifact_url(dir, &format!("space_{actual_id}_preview.png"));
     let contact_sheet_url =
         cache_busted_artifact_url(dir, &format!("space_{actual_id}_contact_sheet.png"));
+    let filmstrip_url =
+        cache_busted_artifact_url(dir, &format!("space_{actual_id}_filmstrip.png"));
     let anim_mp4_url = cache_busted_artifact_url(dir, &format!("space_{actual_id}_anim.mp4"));
     let anim_gif_url = cache_busted_artifact_url(dir, &format!("space_{actual_id}_anim.gif"));
     let pcb_svg_url = cache_busted_artifact_url(dir, &format!("space_{actual_id}_pcb.svg"));
     let blood_html_url =
         cache_busted_artifact_url(dir, &format!("space_{actual_id}_blood_app.html"));
+    let choreography = if cart_id == "3d-studio" {
+        serde_json::to_value(omnirattle_cartridge_3d::parse_choreography_metadata(&script))
+            .unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
 
     let (active_constraints, _) = ctx
         .runtime
@@ -298,6 +309,8 @@ async fn build_space_view(
         "glb_url": glb_url,
         "preview_url": preview_url,
         "contact_sheet_url": contact_sheet_url,
+        "filmstrip_url": filmstrip_url,
+        "choreography": choreography,
         "anim_mp4_url": anim_mp4_url,
         "anim_gif_url": anim_gif_url,
         "pcb_svg_url": pcb_svg_url,
@@ -385,17 +398,32 @@ pub fn build_axum_router(ctx: Arc<GatewaySharedContext>) -> AxumRouter {
         .route("/api/studio/constraints/close", post(api_close_constraint))
         .route("/api/studio/render-local-video", post(api_render_local_video))
         .route("/api/studio/contact-sheet", post(api_render_contact_sheet))
+        .route("/api/studio/filmstrip", post(api_render_filmstrip))
         .route("/api/studio/export-cad", post(api_export_cad))
         .route("/api/studio/verify", post(api_run_verifier))
         .route("/api/studio/miniapps/instantiate", post(api_miniapp_instantiate))
         .route("/api/studio/miniapps/register", post(api_miniapp_register))
-        // Real-Time Multi-Agent Loop, Approvals, Steering, `/btw`, `/compact` & Swarm Tasks
+        // Real-Time Multi-Agent Loop, Active Run State Machine, Approvals, Steering, `/btw`, `/compact` & Swarm Tasks
         .route("/api/agent/run", post(api_agent_run))
+        .route("/api/agent/runs/active", get(api_agent_active_runs))
         .route("/api/agent/approve-tool", post(api_agent_approve_tool))
         .route("/api/agent/steer", post(api_agent_steer))
         .route("/api/agent/btw", post(api_agent_btw))
         .route("/api/agent/compact", post(api_agent_compact))
         .route("/api/agent/tasks/cancel", post(api_agent_cancel_task))
+        // Live Web Search, Technical Documentation Lookup, & Built-in `taehnkim/webxtract` Extraction
+        .route("/api/web/search", post(api_web_search))
+        .route("/api/web/docs", post(api_web_docs))
+        .route("/api/web/extract", post(api_web_extract))
+        // Skills (`SKILL.md`) & Hot-Pluggable Plugin Manager (GitHub / URL / Featured Catalog)
+        .route("/api/extensions/catalog", get(api_extensions_catalog))
+        .route("/api/skills/detail", get(api_skill_detail))
+        .route("/api/skills/save", post(api_skill_save))
+        .route("/api/skills/toggle", post(api_skill_toggle))
+        .route("/api/skills/delete", post(api_skill_delete))
+        .route("/api/plugins/install", post(api_plugin_install))
+        .route("/api/plugins/toggle", post(api_plugin_toggle))
+        .route("/api/plugins/uninstall", post(api_plugin_uninstall))
         // Model Auth Vault, Real OAuth PKCE, Local CLI Import, Live Ping & Routing Policy
         .route("/api/models/oauth/start", post(api_oauth_start))
         .route("/api/models/oauth/complete", post(api_oauth_complete))
@@ -523,8 +551,19 @@ async fn serve_static_file(path: &std::path::Path) -> Response {
 async fn api_events_subscribe(
     State(ctx): State<Arc<GatewaySharedContext>>,
 ) -> Sse<impl futures_util::Stream<Item = Result<AxumSseEvent, Infallible>>> {
+    // Immediately emit `ActiveRunsSnapshot` on stream open so reconnected tabs / F5 reloads / LAN devices
+    // instantly rehydrate spinning conversation indicators, run phases, and segmented thoughts!
+    let initial_runs = ctx.runtime.event_bus.list_active_runs();
+    let init_payload = serde_json::to_string(&StudioSseEvent::ActiveRunsSnapshot {
+        runs: initial_runs,
+    })
+    .unwrap_or_else(|_| "{}".into());
+    let init_ev = AxumSseEvent::default()
+        .event("studio_event")
+        .data(init_payload);
+
     let rx = ctx.runtime.event_bus.subscribe();
-    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+    let live_stream = futures_util::stream::unfold(rx, |mut rx| async move {
         loop {
             match rx.recv().await {
                 Ok(ev) => {
@@ -537,9 +576,11 @@ async fn api_events_subscribe(
             }
         }
     });
-    Sse::new(stream).keep_alive(
+    let combined = futures_util::stream::once(async move { Ok(init_ev) })
+        .chain(futures_util::StreamExt::boxed(live_stream));
+    Sse::new(combined).keep_alive(
         KeepAlive::new()
-            .interval(Duration::from_secs(12))
+            .interval(Duration::from_secs(10))
             .text("keepalive"),
     )
 }
@@ -644,6 +685,9 @@ async fn api_bootstrap(
         }
     };
     let transport_telemetry = jcode_providers::snapshot_transport_telemetry();
+    let active_runs = ctx.runtime.event_bus.list_active_runs();
+    let skills = skills_plugins::list_skills(&ctx.runtime.workspace_root, true);
+    let installed_plugins = skills_plugins::list_installed_plugins(&ctx.runtime.workspace_root);
 
     Json(json!({
         "cartridges": cartridges,
@@ -652,6 +696,9 @@ async fn api_bootstrap(
         "conversations": conversations,
         "conversations_by_space": conversations_by_space,
         "active_conversation_id": active_conv_id,
+        "active_runs": active_runs,
+        "skills": skills,
+        "installed_plugins": installed_plugins,
         "messages": messages,
         "archived_segments": archived_segments,
         "bunny_tasks": bunny_tasks,
@@ -680,10 +727,12 @@ async fn api_conversation_thread(
         .store
         .list_studio_messages(&cid, false)
         .unwrap_or_default();
+    let active_run = ctx.runtime.event_bus.active_run_for_conversation(&cid);
     Json(json!({
         "ok": true,
         "conversation_id": cid,
         "messages": messages,
+        "active_run": active_run,
     }))
 }
 
@@ -1149,6 +1198,63 @@ async fn api_render_contact_sheet(
 }
 
 #[derive(Deserialize)]
+struct FilmstripInput {
+    space_id: i64,
+    script: Option<String>,
+    sample_count: Option<usize>,
+    duration_sec: Option<f64>,
+    panel_px: Option<u32>,
+    spp: Option<u32>,
+}
+
+async fn api_render_filmstrip(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<FilmstripInput>,
+) -> Json<Value> {
+    let (_, stored_script) = ctx
+        .runtime
+        .store
+        .get_space_script_and_cartridge(input.space_id)
+        .unwrap_or_default();
+    let code = input
+        .script
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(stored_script);
+    let c3d = Cartridge3dStudio::new(&ctx.runtime.vendor_bob_dir);
+    match c3d
+        .render_animation_filmstrip(
+            input.space_id as u64,
+            &code,
+            &ctx.runtime.artifacts_dir,
+            input.sample_count.unwrap_or(6),
+            input.duration_sec,
+            input.panel_px.unwrap_or(260),
+            input.spp.unwrap_or(10),
+            true,
+        )
+        .await
+    {
+        Ok(res) => {
+            let url = res
+                .composite_png_path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .and_then(|f| cache_busted_artifact_url(&ctx.runtime.artifacts_dir, f));
+            Json(json!({
+                "ok": true,
+                "elapsed_ms": res.elapsed_ms,
+                "sample_count": res.sample_count,
+                "filmstrip_url": url,
+                "choreography": res.metadata,
+                "kinematics_audit": res.kinematics_audit,
+            }))
+        }
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
 struct ExportCadInput {
     space_id: i64,
     format: String,
@@ -1296,47 +1402,134 @@ struct AgentRunInput {
     prompt: String,
     current_script: String,
     target_part: Option<String>,
+    #[serde(default)]
+    async_dispatch: Option<bool>,
+}
+
+async fn api_agent_active_runs(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+) -> Json<Value> {
+    Json(json!({
+        "ok": true,
+        "runs": ctx.runtime.event_bus.list_active_runs(),
+    }))
 }
 
 async fn api_agent_run(
     State(ctx): State<Arc<GatewaySharedContext>>,
     Json(input): Json<AgentRunInput>,
 ) -> Json<Value> {
+    let resolved_conv = match input.conversation_id.clone().filter(|s| !s.trim().is_empty()) {
+        Some(cid) => ctx
+            .runtime
+            .store
+            .list_conversations(input.space_id)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|c| c.id == cid)
+            .or_else(|| ctx.runtime.store.ensure_default_conversation(input.space_id).ok()),
+        None => ctx.runtime.store.ensure_default_conversation(input.space_id).ok(),
+    };
+    let resolved_cid = resolved_conv
+        .map(|c| c.id)
+        .unwrap_or_else(|| input.conversation_id.clone().unwrap_or_default());
+    let run_id = format!("run_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+    let async_mode = input.async_dispatch.unwrap_or(false);
+
+    // Auto-title immediately on first user turn so the sidebar spinner sits next to the real topic title!
+    if !resolved_cid.is_empty() {
+        ctx.runtime
+            .store
+            .auto_title_conversation_if_default(&resolved_cid, &input.prompt);
+    }
+
     let app = ctx.laravel_app.clone();
     let app_inner = ctx.laravel_app.clone();
     let rt = ctx.runtime.clone();
     let cart_id = input.cartridge_id.clone();
     let prompt = input.prompt.clone();
     let cur_script = input.current_script.clone();
-    let conv_id = input.conversation_id.clone();
+    let conv_id_opt = if resolved_cid.is_empty() {
+        None
+    } else {
+        Some(resolved_cid.clone())
+    };
     let target_part = input.target_part.clone();
     let space_id = input.space_id;
+    let run_id_for_task = run_id.clone();
 
     let prompt_for_title = input.prompt.clone();
     let store_for_title = ctx.runtime.store.clone();
+    let async_err_cid = resolved_cid.clone();
+    let async_err_sid = space_id;
+    let is_async_spawn = async_mode;
 
     // Execute inside `tokio::spawn` so transient LAN/browser HTTP drops never half-abort an active multi-subagent 3D turn!
     let turn_handle = tokio::spawn(async move {
         let res = app
             .scope(async move || {
-                execute_streaming_agent_turn(
+                execute_streaming_agent_turn_with_run_id(
                     app_inner,
                     rt,
                     space_id,
-                    conv_id,
+                    conv_id_opt,
                     &cart_id,
                     &prompt,
                     &cur_script,
                     target_part.as_deref(),
+                    Some(run_id_for_task),
                 )
                 .await
             })
             .await;
-        if let Ok(ref out) = res {
-            store_for_title.auto_title_conversation_if_default(&out.conversation_id, &prompt_for_title);
+        match &res {
+            Ok(out) => {
+                store_for_title
+                    .auto_title_conversation_if_default(&out.conversation_id, &prompt_for_title);
+            }
+            Err(err_msg) if is_async_spawn && !async_err_cid.is_empty() => {
+                let _ = store_for_title.append_studio_message(
+                    &async_err_cid,
+                    async_err_sid,
+                    "system",
+                    "RuntimeGuard",
+                    "error",
+                    "RunError",
+                    "",
+                    &format!("执行异常: {err_msg}"),
+                    &json!([]),
+                    &json!([]),
+                    None,
+                    &json!([]),
+                    0.0,
+                    &json!({}),
+                );
+            }
+            _ => {}
         }
         res
     });
+
+    if async_mode {
+        let conversations = ctx
+            .runtime
+            .store
+            .list_conversations(input.space_id)
+            .unwrap_or_default();
+        let conversations_by_space = ctx
+            .runtime
+            .store
+            .list_all_conversations_by_space()
+            .unwrap_or_default();
+        return Json(json!({
+            "ok": true,
+            "async_dispatched": true,
+            "run_id": run_id,
+            "conversation_id": resolved_cid,
+            "conversations": conversations,
+            "conversations_by_space": conversations_by_space,
+        }));
+    }
 
     let turn_res = match turn_handle.await {
         Ok(r) => r,
@@ -1465,6 +1658,7 @@ async fn api_agent_approve_tool(
 struct SteerRunInput {
     run_id: String,
     cancel: Option<bool>,
+    action: Option<String>,
     steer_message: Option<String>,
 }
 
@@ -1472,9 +1666,14 @@ async fn api_agent_steer(
     State(ctx): State<Arc<GatewaySharedContext>>,
     Json(input): Json<SteerRunInput>,
 ) -> Json<Value> {
+    let should_cancel = input.cancel.unwrap_or(false)
+        || input
+            .action
+            .as_deref()
+            .is_some_and(|a| a.eq_ignore_ascii_case("stop") || a.eq_ignore_ascii_case("cancel"));
     let found = ctx.runtime.event_bus.steer_or_cancel_run(
         &input.run_id,
-        input.cancel.unwrap_or(false),
+        should_cancel,
         input.steer_message,
     );
     Json(json!({ "ok": found }))
@@ -2270,6 +2469,254 @@ async fn api_colab_approve(
     Json(json!({ "ok": true, "message": msg, "colab_jobs": colab_jobs }))
 }
 
+// ==================== Web Search, Docs Lookup (`webxtract`), Skills & Plugins REST API ====================
+
+#[derive(Deserialize)]
+struct WebSearchInput {
+    query: String,
+    max_results: Option<usize>,
+    domain_filter: Option<String>,
+}
+
+async fn api_web_search(Json(input): Json<WebSearchInput>) -> Json<Value> {
+    match web_intel::web_search_live(
+        &input.query,
+        input.max_results.unwrap_or(6),
+        input.domain_filter.as_deref(),
+    )
+    .await
+    {
+        Ok(v) => Json(v),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
+struct WebDocsInput {
+    library_or_topic: String,
+    query: String,
+    max_chars: Option<usize>,
+}
+
+async fn api_web_docs(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<WebDocsInput>,
+) -> Json<Value> {
+    match web_intel::docs_lookup_live(
+        &ctx.runtime.workspace_root,
+        &input.library_or_topic,
+        &input.query,
+        input.max_chars,
+    )
+    .await
+    {
+        Ok(v) => Json(v),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
+struct WebExtractInput {
+    url: String,
+    focus_query: Option<String>,
+    max_chars: Option<usize>,
+    #[serde(default)]
+    include_frontmatter: bool,
+}
+
+async fn api_web_extract(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<WebExtractInput>,
+) -> Json<Value> {
+    match web_intel::web_extract_url(
+        &ctx.runtime.workspace_root,
+        &input.url,
+        input.focus_query.as_deref(),
+        input.max_chars,
+        input.include_frontmatter,
+    )
+    .await
+    {
+        Ok(rep) => Json(serde_json::to_value(rep).unwrap_or_else(|_| json!({ "ok": false }))),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+async fn api_extensions_catalog(State(ctx): State<Arc<GatewaySharedContext>>) -> Json<Value> {
+    let root = &ctx.runtime.workspace_root;
+    let skills = skills_plugins::list_skills(root, true);
+    let installed_plugins = skills_plugins::list_installed_plugins(root);
+    let featured_catalog = skills_plugins::list_featured_catalog(root);
+    let active_plugin_tools: Vec<Value> = skills_plugins::list_active_plugin_tools(root)
+        .into_iter()
+        .map(|(pid, t)| {
+            json!({
+                "plugin_id": pid,
+                "name": t.name,
+                "description": t.description,
+                "parameters_schema": t.parameters_schema,
+            })
+        })
+        .collect();
+    Json(json!({
+        "ok": true,
+        "skills": skills,
+        "installed_plugins": installed_plugins,
+        "featured_catalog": featured_catalog,
+        "active_plugin_tools": active_plugin_tools,
+        "webxtract_ready": web_intel::resolve_webxtract_dir(root).is_some(),
+    }))
+}
+
+async fn api_skill_detail(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    let slug = q.get("slug").cloned().unwrap_or_default();
+    match skills_plugins::load_skill_document(&ctx.runtime.workspace_root, &slug) {
+        Ok(doc) => Json(json!({ "ok": true, "skill": doc })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
+struct SaveSkillInput {
+    slug: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    category: String,
+    markdown_body: String,
+}
+
+async fn api_skill_save(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<SaveSkillInput>,
+) -> Json<Value> {
+    let root = &ctx.runtime.workspace_root;
+    match skills_plugins::save_user_skill(
+        root,
+        &input.slug,
+        &input.title,
+        &input.description,
+        &input.category,
+        &input.markdown_body,
+        None,
+    ) {
+        Ok(saved) => Json(json!({
+            "ok": true,
+            "skill": saved,
+            "skills": skills_plugins::list_skills(root, true),
+        })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
+struct ToggleSkillInput {
+    slug: String,
+    enabled: bool,
+}
+
+async fn api_skill_toggle(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<ToggleSkillInput>,
+) -> Json<Value> {
+    let root = &ctx.runtime.workspace_root;
+    match skills_plugins::toggle_skill_enabled(root, &input.slug, input.enabled) {
+        Ok(()) => Json(json!({
+            "ok": true,
+            "skills": skills_plugins::list_skills(root, true),
+        })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
+struct DeleteSkillInput {
+    slug: String,
+}
+
+async fn api_skill_delete(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<DeleteSkillInput>,
+) -> Json<Value> {
+    let root = &ctx.runtime.workspace_root;
+    match skills_plugins::delete_user_skill(root, &input.slug) {
+        Ok(()) => Json(json!({
+            "ok": true,
+            "skills": skills_plugins::list_skills(root, true),
+        })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
+struct InstallPluginInput {
+    source: String,
+}
+
+async fn api_plugin_install(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<InstallPluginInput>,
+) -> Json<Value> {
+    let root = &ctx.runtime.workspace_root;
+    match skills_plugins::install_skill_or_plugin_from_source(root, &input.source).await {
+        Ok(res) => Json(json!({
+            "ok": true,
+            "installed": res,
+            "skills": skills_plugins::list_skills(root, true),
+            "installed_plugins": skills_plugins::list_installed_plugins(root),
+            "featured_catalog": skills_plugins::list_featured_catalog(root),
+        })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
+struct TogglePluginInput {
+    plugin_id: String,
+    enabled: bool,
+}
+
+async fn api_plugin_toggle(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<TogglePluginInput>,
+) -> Json<Value> {
+    let root = &ctx.runtime.workspace_root;
+    match skills_plugins::toggle_plugin_enabled(root, &input.plugin_id, input.enabled) {
+        Ok(()) => Json(json!({
+            "ok": true,
+            "skills": skills_plugins::list_skills(root, true),
+            "installed_plugins": skills_plugins::list_installed_plugins(root),
+        })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
+struct UninstallPluginInput {
+    plugin_id: String,
+}
+
+async fn api_plugin_uninstall(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<UninstallPluginInput>,
+) -> Json<Value> {
+    let root = &ctx.runtime.workspace_root;
+    match skills_plugins::uninstall_plugin(root, &input.plugin_id) {
+        Ok(()) => Json(json!({
+            "ok": true,
+            "skills": skills_plugins::list_skills(root, true),
+            "installed_plugins": skills_plugins::list_installed_plugins(root),
+            "featured_catalog": skills_plugins::list_featured_catalog(root),
+        })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
 // ==================== Comprehensive Production Integration Test Suite ====================
 
 #[cfg(test)]
@@ -2431,7 +2878,7 @@ mod tests {
                     ])
                     .prevent_stray_prompts();
 
-                execute_streaming_agent_turn(
+                agents::execute_streaming_agent_turn(
                     app1_in,
                     rt1,
                     1,

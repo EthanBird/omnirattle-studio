@@ -27,6 +27,7 @@ interface ArtifactStudioDrawerProps {
   scriptDraft: string;
   frame: number;
   totalFrames: number;
+  playbackSpeed: number;
   isPlaying: boolean;
   selectedPartName: string | null;
   bunnyTasks: BunnyTaskRecord[];
@@ -39,9 +40,11 @@ interface ArtifactStudioDrawerProps {
   onRestoreRevision: (revisionId: number) => void;
   onTogglePlay: () => void;
   onScrubFrame: (frame: number) => void;
+  onChangePlaybackSpeed: (speed: number) => void;
   onLockHumanAnchor: () => void;
   onSelectPart: (part: string | null) => void;
   onRequestContactSheet: () => void;
+  onRequestFilmstrip: () => void;
   onRequestLocalVideo: () => void;
   onRunManualVerifier: () => void;
   onExportCad: (format: "glb" | "stl" | "obj" | "3mf") => void;
@@ -55,6 +58,7 @@ export const ArtifactStudioDrawer: React.FC<ArtifactStudioDrawerProps> = ({
   scriptDraft,
   frame,
   totalFrames,
+  playbackSpeed,
   isPlaying,
   selectedPartName,
   bunnyTasks,
@@ -67,9 +71,11 @@ export const ArtifactStudioDrawer: React.FC<ArtifactStudioDrawerProps> = ({
   onRestoreRevision,
   onTogglePlay,
   onScrubFrame,
+  onChangePlaybackSpeed,
   onLockHumanAnchor,
   onSelectPart,
   onRequestContactSheet,
+  onRequestFilmstrip,
   onRequestLocalVideo,
   onRunManualVerifier,
   onExportCad,
@@ -234,6 +240,9 @@ export const ArtifactStudioDrawer: React.FC<ArtifactStudioDrawerProps> = ({
               glbUrl={space.glb_url}
               previewImageUrl={space.preview_url}
               contactSheetUrl={space.contact_sheet_url}
+              filmstripUrl={space.filmstrip_url}
+              choreography={space.choreography}
+              scriptDraft={scriptDraft}
               animMp4Url={space.anim_mp4_url}
               animGifUrl={space.anim_gif_url}
               parts={space.parts || []}
@@ -241,12 +250,15 @@ export const ArtifactStudioDrawer: React.FC<ArtifactStudioDrawerProps> = ({
               warningCount={space.warnings?.length || 0}
               frame={frame}
               totalFrames={totalFrames}
+              playbackSpeed={playbackSpeed}
               isPlaying={isPlaying}
               selectedPartName={selectedPartName}
               onTogglePlay={onTogglePlay}
               onScrubFrame={onScrubFrame}
+              onChangePlaybackSpeed={onChangePlaybackSpeed}
               onLockHumanAnchor={onLockHumanAnchor}
               onSelectPart={onSelectPart}
+              onRequestFilmstrip={onRequestFilmstrip}
               onRequestLocalVideo={onRequestLocalVideo}
               busyMedia={busyMedia}
             />
