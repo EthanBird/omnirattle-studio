@@ -20,7 +20,9 @@
 /frontend/dist/
 /frontend/.vite/
 
-# Release Packaging Scratch
+# Release Packaging Scratch & Root Portable Binary
+/omnirattle-studio.exe
+/omnirattle-studio
 /release-dist/
 *.zip
 SHA256SUMS.txt

@@ -94,6 +94,10 @@ pub fn resolve_fastcolab_binary(workspace_root: &Path) -> Option<PathBuf> {
         "fastcolab"
     };
     let candidates = [
+        workspace_root
+            .join("storage")
+            .join(".runtime")
+            .join(exe_name),
         workspace_root.join("target").join("release").join(exe_name),
         workspace_root.join("target").join("debug").join(exe_name),
         workspace_root

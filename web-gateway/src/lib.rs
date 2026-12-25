@@ -2,6 +2,7 @@
 
 pub mod agents;
 pub mod codex_provider;
+pub mod embedded;
 pub mod fastcolab_bridge;
 pub mod jcode_providers;
 pub mod ptc_js;
@@ -94,7 +95,27 @@ pub fn build_shared_context(root: PathBuf) -> Result<Arc<GatewaySharedContext>, 
         &master_key,
     )?);
 
-    let vendor_bob_dir = root.join("vendor").join("bob");
+    // Prefer repo `vendor/bob` in dev mode; otherwise transparently self-extract embedded `bob` + `fastcolab` + `colab_gpu_dispatcher.py`!
+    let repo_bob_dir = root.join("vendor").join("bob");
+    let expected_bob = repo_bob_dir.join(if cfg!(windows) {
+        "bob-windows-x86_64.exe"
+    } else {
+        "bob-linux-x86_64"
+    });
+    let (vendor_bob_dir, colab_dispatcher_py) = if expected_bob.exists() {
+        (
+            repo_bob_dir,
+            root.join("cartridges")
+                .join("cartridge-3d-studio")
+                .join("colab-optix-worker")
+                .join("colab_gpu_dispatcher.py"),
+        )
+    } else {
+        let extracted = embedded::ensure_embedded_runtime_extracted(&storage_dir)?;
+        let disp = extracted.join("colab_gpu_dispatcher.py");
+        (extracted, disp)
+    };
+
     let mut registry = CartridgeRegistry::new();
     registry.register(Arc::new(Cartridge3dStudio::new(&vendor_bob_dir)));
     registry.register(Arc::new(CartridgePcbEda));
@@ -109,11 +130,7 @@ pub fn build_shared_context(root: PathBuf) -> Result<Arc<GatewaySharedContext>, 
         workspace_root: root.clone(),
         artifacts_dir,
         vendor_bob_dir,
-        colab_dispatcher_py: root
-            .join("cartridges")
-            .join("cartridge-3d-studio")
-            .join("colab-optix-worker")
-            .join("colab_gpu_dispatcher.py"),
+        colab_dispatcher_py,
         subagent_sessions: Mutex::new(HashMap::new()),
         subagent_waiters: Mutex::new(HashMap::new()),
     });
@@ -342,7 +359,8 @@ async fn decoupled_cors_middleware(req: Request, next: AxumNext) -> Response {
 
 pub fn build_axum_router(ctx: Arc<GatewaySharedContext>) -> AxumRouter {
     AxumRouter::new()
-        .route("/", get(api_service_health))
+        .route("/", get(serve_embedded_root))
+        .route("/index.html", get(serve_embedded_root))
         .route("/api/health", get(api_service_health))
         .route("/up", get(|| async { "OK" }))
         .route("/artifacts/{file}", get(serve_generated_artifact))
@@ -402,6 +420,7 @@ pub fn build_axum_router(ctx: Arc<GatewaySharedContext>) -> AxumRouter {
         .route("/api/colab/status", get(api_colab_status))
         .route("/api/colab/emergency-release", post(api_colab_emergency_release))
         .route("/api/colab/approve", post(api_colab_approve))
+        .fallback(get(serve_embedded_spa_fallback))
         .layer(middleware::from_fn(decoupled_cors_middleware))
         .with_state(ctx)
 }
@@ -422,12 +441,48 @@ async fn api_service_health(State(ctx): State<Arc<GatewaySharedContext>>) -> Jso
         .collect();
     Json(json!({
         "ok": true,
-        "service": "omnirattle-agent-api",
-        "architecture": "decoupled_headless_api",
-        "version": "3.0.0",
+        "service": "omnirattle-studio",
+        "embedded_frontend": embedded::has_embedded_frontend(),
+        "version": env!("CARGO_PKG_VERSION"),
         "deferred_tools_count": ctx.runtime.deferred_tools.tool_count(),
         "cartridges": cartridges,
     }))
+}
+
+async fn serve_embedded_root(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    req: Request,
+) -> Response {
+    if let Some((mime, bytes, cache)) = embedded::lookup_embedded_frontend("index.html") {
+        let mut resp = Response::new(bytes.into());
+        resp.headers_mut()
+            .insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+        resp.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+        return resp;
+    }
+    let _ = req;
+    api_service_health(State(ctx)).await.into_response()
+}
+
+async fn serve_embedded_spa_fallback(req: Request) -> Response {
+    let path = req.uri().path();
+    if path.starts_with("/api/") {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": format!("API route not found: {path}") })),
+        )
+            .into_response();
+    }
+    if let Some((mime, bytes, cache)) = embedded::lookup_embedded_frontend(path) {
+        let mut resp = Response::new(bytes.into());
+        resp.headers_mut()
+            .insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+        resp.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+        return resp;
+    }
+    StatusCode::NOT_FOUND.into_response()
 }
 
 async fn serve_generated_artifact(

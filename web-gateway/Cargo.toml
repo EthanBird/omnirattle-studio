@@ -2,9 +2,15 @@
 name = "omnirattle-web-gateway"
 version.workspace = true
 edition.workspace = true
+autobins = false
+default-run = "omnirattle-studio"
 
 [lib]
 name = "app"
+
+[[bin]]
+name = "omnirattle-studio"
+path = "src/main.rs"
 
 [dependencies]
 laravel = { package = "laravel-rust", version = "0.5.0", features = [

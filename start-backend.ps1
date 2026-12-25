@@ -1,17 +1,14 @@
-# Start OmniRattle Headless Rust Agent API Server (Default: 0.0.0.0:8787 for LAN + Local)
+# Start OmniRattle All-in-One Studio (Single Binary: Embedded Web UI + Agent API + Bob 3D Kernel)
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 if (-not $env:OMNIRATTLE_BIND) { $env:OMNIRATTLE_BIND = "0.0.0.0:8787" }
-if (-not $env:OMNIRATTLE_CORS_ORIGIN) { $env:OMNIRATTLE_CORS_ORIGIN = "*" }
 
-Write-Host "Starting OmniRattle Headless Agent API on http://$($env:OMNIRATTLE_BIND) ..." -ForegroundColor Cyan
-
-if (Test-Path ".\target\release\omnirattle-web-gateway.exe") {
-    .\target\release\omnirattle-web-gateway.exe
-} elseif (Test-Path ".\omnirattle-web-gateway.exe") {
-    .\omnirattle-web-gateway.exe
-} elseif (Test-Path ".\target\debug\omnirattle-web-gateway.exe") {
-    .\target\debug\omnirattle-web-gateway.exe
+if (Test-Path ".\target\release\omnirattle-studio.exe") {
+    .\target\release\omnirattle-studio.exe @args
+} elseif (Test-Path ".\omnirattle-studio.exe") {
+    .\omnirattle-studio.exe @args
+} elseif (Test-Path ".\target\debug\omnirattle-studio.exe") {
+    .\target\debug\omnirattle-studio.exe @args
 } else {
-    cargo run --release --ignore-rust-version -p omnirattle-web-gateway
+    cargo run --release --ignore-rust-version --bin omnirattle-studio -- @args
 }

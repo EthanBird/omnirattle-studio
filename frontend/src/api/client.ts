@@ -18,7 +18,19 @@ export function getApiBaseUrl(): string {
     typeof window !== "undefined" && window.location?.hostname
       ? window.location.hostname
       : "127.0.0.1";
-  const dynamicDefault = `${browserProto}//${browserHost}:8787`;
+  const browserPort =
+    typeof window !== "undefined" && window.location?.port
+      ? window.location.port
+      : "";
+
+  // In single-binary mode (`omnirattle-studio.exe` serving both UI and `/api/*` on the same port)
+  // or behind a reverse proxy, use `window.location.origin` directly!
+  // Only point to `:8787` when running the decoupled Vite dev/preview server (`:5173` / `:4173`).
+  const isDecoupledViteServer = browserPort === "5173" || browserPort === "4173";
+  const dynamicDefault =
+    typeof window !== "undefined" && !isDecoupledViteServer && window.location?.origin
+      ? window.location.origin
+      : `${browserProto}//${browserHost}:8787`;
 
   const saved =
     typeof window !== "undefined" ? window.localStorage.getItem(STORAGE_KEY) : null;

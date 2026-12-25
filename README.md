@@ -112,48 +112,44 @@ flowchart LR
 
 ## Quick Start / 快速启动
 
-### Prerequisites
+### Option A: Single-Binary Zero-Config Launch (Recommended / 单文件开箱即用)
+
+Download **`omnirattle-studio.exe`** from **[GitHub Releases](https://github.com/EthanBird/omnirattle-studio/releases)** — the React + Three.js Web Studio, Rust Multi-Agent Runtime, `bndrwe/bob` CPU & GPU 3D kernel, and `fastcolab` are all compiled into **one single standalone executable**!
+
+- **Double-click `omnirattle-studio.exe`** (or run `.\omnirattle-studio.exe` in a terminal):
+  1. Automatically binds `0.0.0.0:8787` (accessible locally at `http://localhost:8787` and across your LAN at `http://<YOUR-LAN-IP>:8787`).
+  2. Transparently extracts the embedded `bob` 3D ray-tracing kernel into `./storage/.runtime/` on first boot.
+  3. **Automatically opens `http://localhost:8787` in your default browser!**
+
+```powershell
+# Custom port or headless server mode (without opening browser):
+.\omnirattle-studio.exe --port 9000
+.\omnirattle-studio.exe --headless
+```
+
+### Option B: Build from Source & Decoupled Frontend/Backend Dev Mode
+
+#### Prerequisites
 - **Rust** `1.85+` (`cargo`)
-- **Node.js** `20+` & **pnpm** `9+` (needed for frontend dev/build and the JS PTC `node:vm` sandbox)
+- **Node.js** `20+` & **pnpm** `9+` (for frontend hot-reload dev/build and the JS PTC `node:vm` sandbox)
 - *(Optional)* Python `3.10+` with `uv tool install google-colab-cli` for live Google Colab GPU dispatching
 
-### 1. Run Headless Backend API (`0.0.0.0:8787`)
-
-**Windows (PowerShell):**
-```powershell
-.\start-backend.ps1
-```
-
-**Linux / macOS:**
+#### Build All-in-One Single Executable (`omnirattle-studio.exe`)
 ```bash
-chmod +x start-backend.sh start-frontend.sh
-./start-backend.sh
+cd frontend && pnpm install && pnpm run build && cd ..
+cargo build --release --ignore-rust-version --bin omnirattle-studio
 ```
 
-Or directly via Cargo:
-```bash
-cargo run --release --ignore-rust-version -p omnirattle-web-gateway
-```
-
-### 2. Run Standalone Web Studio (`0.0.0.0:5173`)
-
-**Windows (PowerShell):**
+#### Or Run Decoupled Frontend (`:5173`) + Backend (`:8787`) for Hot-Reload Development
 ```powershell
-cd frontend
-pnpm install
-cd ..
+# Terminal 1 — Rust Agent Server (0.0.0.0:8787)
+.\start-backend.ps1 --no-open
+
+# Terminal 2 — Vite Hot-Reload Frontend (0.0.0.0:5173 -> talks to :8787 over CORS)
 .\start-frontend.ps1
 ```
 
-**Linux / macOS:**
-```bash
-cd frontend && pnpm install && cd ..
-./start-frontend.sh
-```
-
-Open **`http://localhost:5173`** locally, or **`http://<YOUR-LAN-IP>:5173`** from any other computer/tablet on your local network — the frontend automatically routes API, SSE, and 3D `.glb` requests to `http://<YOUR-LAN-IP>:8787`.
-
-### 3. Run Workspace Test Suite
+### Run Workspace Test Suite
 
 ```bash
 cargo test --ignore-rust-version --workspace

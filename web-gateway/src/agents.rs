@@ -89,23 +89,47 @@ pub struct StudioRuntimeState {
 pub fn default_workspace_root() -> PathBuf {
     if let Ok(explicit) = std::env::var("OMNIRATTLE_ROOT") {
         let p = PathBuf::from(explicit.trim());
-        if p.exists() {
-            return p;
+        if !explicit.trim().is_empty() {
+            let _ = std::fs::create_dir_all(&p);
+            if p.exists() {
+                return p;
+            }
         }
     }
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     if cwd.join("vendor").join("bob").exists() {
-        cwd
-    } else if let Some(parent) = cwd.parent()
+        return cwd;
+    }
+    if let Some(parent) = cwd.parent()
         && parent.join("vendor").join("bob").exists()
     {
-        parent.to_path_buf()
-    } else {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .map(std::path::Path::to_path_buf)
-            .unwrap_or(cwd)
+        return parent.to_path_buf();
     }
+    // Single-binary portable mode: place `storage/` next to `omnirattle-studio(.exe)` if writable,
+    // falling back to OS user data dir (`%LOCALAPPDATA%\OmniRattle` or `~/.local/share/omnirattle`)
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            if std::fs::create_dir_all(exe_dir.join("storage")).is_ok() {
+                return exe_dir.to_path_buf();
+            }
+        }
+    }
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        let fallback = PathBuf::from(local_app).join("OmniRattle");
+        if std::fs::create_dir_all(&fallback).is_ok() {
+            return fallback;
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let fallback = PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("omnirattle");
+        if std::fs::create_dir_all(&fallback).is_ok() {
+            return fallback;
+        }
+    }
+    cwd
 }
 
 pub fn cache_busted_artifact_url(artifacts_dir: &std::path::Path, filename: &str) -> Option<String> {
