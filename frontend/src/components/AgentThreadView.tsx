@@ -98,6 +98,7 @@ interface AgentThreadViewProps {
   ) => void;
   onEditAndResend: (fromMessageId: number, editedPrompt: string) => void;
   onRegenerateFromAssistant: (assistantMessageId: number, precedingUserPrompt: string) => void;
+  onResumeCheckpoint?: (assistantMessageId: number, recoverableRunId?: string) => void;
   onStopRun: (runId: string) => void;
   onCompactConversation: () => void;
   onInstantiateMiniApp: (slug: string) => void;
@@ -187,6 +188,7 @@ export const AgentThreadView: React.FC<AgentThreadViewProps> = ({
   onSendPrompt,
   onEditAndResend,
   onRegenerateFromAssistant,
+  onResumeCheckpoint,
   onStopRun,
   onCompactConversation,
   onInstantiateMiniApp,
@@ -338,6 +340,12 @@ export const AgentThreadView: React.FC<AgentThreadViewProps> = ({
       case "inspect_media":
       case "subagent_inspect_media":
         return `多模态媒体检视与信号分析 (${tc.arguments?.source || "preview"})`;
+      case "diagnose_3d_spatial_structure":
+      case "subagent_diagnose_3d_spatial":
+        return "三维全向遮挡扫描 · 识别内部隐藏构件与精确网格间隙";
+      case "spatial_probe_3d":
+      case "subagent_spatial_probe_3d":
+        return `Bob-GPU 三维空间探针精渲 (${tc.arguments?.mode || "hd"} · ${(tc.arguments?.quality_tier || "hd").toUpperCase()})`;
       case "rattle_prove_and_compile":
       case "subagent_rattle_prove_and_compile":
       case "prover_compile_rattle_on_colab":
@@ -359,7 +367,37 @@ export const AgentThreadView: React.FC<AgentThreadViewProps> = ({
       case "evaluate_workspace_script":
         return "编译几何流形并更新实时画布";
       case "execute_ptc_js":
-        return "执行 JavaScript PTC 编排程序";
+        return "执行进程内 TypeScript/JS PTC 编排程序";
+      case "ws_list_files":
+      case "subagent_ws_list_files":
+        return `扫描项目工作区文件目录 (${tc.arguments?.subpath || "/"})`;
+      case "ws_read_file":
+      case "subagent_ws_read_file":
+        return `读取工作区文件 (${tc.arguments?.path || ""})`;
+      case "ws_write_file":
+      case "subagent_ws_write_file":
+        return `写入项目工作区文件 (${tc.arguments?.path || ""})`;
+      case "ws_edit_file":
+      case "subagent_ws_edit_file":
+        return `精确局部编辑工作区文件 (${tc.arguments?.path || ""})`;
+      case "ws_analyze_file":
+      case "subagent_ws_analyze_file":
+        return `原生 Rust 解析 3D/数据文件 (${tc.arguments?.path || ""})`;
+      case "ws_run_code":
+      case "subagent_ws_run_code":
+        return `运行内嵌 TypeScript + math3d 科学计算 (${tc.arguments?.entry_file || "内联求解"})`;
+      case "decompose_assembly_parts":
+        return "拆解总装为独立可打印零件 (.pipe + 毫米落床 .stl)";
+      case "configure_exploded_view":
+        return `配置三级装配爆炸分解图与目标解耦 (${tc.arguments?.active_target || "总装爆炸向量"})`;
+      case "layout_and_audit_3d_print":
+        return `拓竹 ${tc.arguments?.printer_model || "P2S"} 多盘自动摆盘、DFAM 审查与 .3mf 导出`;
+      case "slice_3d_print_plates":
+        return `调用外部专业切片引擎生成 ${tc.arguments?.support_type || "tree"} 支撑与 ${tc.arguments?.infill_pattern || "gyroid"} 填充刀路`;
+      case "query_or_control_3d_printer":
+        return `拓竹 3D 打印机局域网通信 (${tc.arguments?.action || "status"})`;
+      case "dispatch_bambu_print_job":
+        return `经 FTPS/MQTT 发送打印工程至拓竹 P2S (第 ${tc.arguments?.plate_index || 1} 盘)`;
       case "tool_search":
         return `检索内置工具 (${tc.arguments?.query || ""})`;
       case "tool_invoke":
@@ -1601,6 +1639,7 @@ export const AgentThreadView: React.FC<AgentThreadViewProps> = ({
                 [
                   "evaluate_workspace_script",
                   "execute_ptc_js",
+                  "ws_run_code",
                   "aesthetic_sculptor",
                   "cinematographer_animator",
                   "spawn_parallel_speculative_fork",
@@ -1777,7 +1816,105 @@ export const AgentThreadView: React.FC<AgentThreadViewProps> = ({
                 )}
 
                 {/* Main Editorial Markdown Output */}
-                {m.content_text && <MarkdownRenderer content={m.content_text} />}
+                {m.content_text ? (
+                  <MarkdownRenderer content={m.content_text} />
+                ) : (
+                  (m.tool_calls?.length > 0 || m.thinking_text) && (
+                    <div
+                      style={{
+                        padding: "10px 13px",
+                        borderRadius: 11,
+                        background: "var(--bg-elevated)",
+                        border: "1px solid var(--border-strong)",
+                        fontSize: "var(--fs-xs)",
+                        color: "var(--text-secondary)",
+                      }}
+                    >
+                      ⚡ 本轮已完成上方工具与子智能体步骤，但在生成最终汇总前中断。可点击下方「从断点继续执行」直接衔接已完成成果。
+                    </div>
+                  )
+                )}
+
+                {/* Durable WAL Checkpoint 1-Click Resume Card (Power Outage / Network Drop / Watchdog Protection) */}
+                {(() => {
+                  const isRecoverable =
+                    Boolean(m.token_usage?.recoverable) ||
+                    m.regime_used === "InterruptedCheckpoint" ||
+                    (!m.content_text?.trim() &&
+                      ((m.tool_calls && m.tool_calls.length > 0) ||
+                        Boolean(m.thinking_text?.trim()))) ||
+                    Boolean(m.content_text?.includes("流式传输中断")) ||
+                    Boolean(m.content_text?.includes("从断点继续执行"));
+                  if (!isRecoverable || !onResumeCheckpoint) return null;
+                  const recRunId =
+                    typeof m.token_usage?.recoverable_run_id === "string"
+                      ? m.token_usage.recoverable_run_id
+                      : undefined;
+                  const salvagedCount =
+                    typeof m.token_usage?.salvaged_tools === "number"
+                      ? m.token_usage.salvaged_tools
+                      : m.tool_calls?.length || 0;
+                  return (
+                    <div
+                      style={{
+                        marginTop: 10,
+                        padding: "11px 14px",
+                        borderRadius: 12,
+                        background: "var(--bg-elevated)",
+                        border: "1px solid var(--border-strong)",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 12,
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 8,
+                          fontSize: "var(--fs-xs)",
+                          color: "var(--text-secondary)",
+                        }}
+                      >
+                        <Zap
+                          size={14}
+                          style={{ color: "var(--accent-amber)", flexShrink: 0 }}
+                        />
+                        <span>
+                          <strong>WAL 断点保护已就绪</strong> · 已保留{" "}
+                          <strong>{salvagedCount}</strong> 项已完成工具/子智能体进度
+                        </span>
+                      </div>
+                      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                        <button
+                          className="primary-btn"
+                          style={{ height: 29, padding: "0 12px" }}
+                          disabled={busy}
+                          title="不重复消耗已完成子智能体/检索步骤的 Token，直接从中断处继续完成组装与渲染"
+                          onClick={() => onResumeCheckpoint(m.id, recRunId)}
+                        >
+                          <Zap size={12.5} />
+                          <span>从断点继续执行</span>
+                        </button>
+                        {precedingUser && (
+                          <button
+                            className="ghost-pill"
+                            style={{ height: 29 }}
+                            disabled={busy}
+                            onClick={() =>
+                              onRegenerateFromAssistant(m.id, precedingUser.content_text)
+                            }
+                          >
+                            <RotateCcw size={12} />
+                            <span>从头重跑</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 {/* Claude-Style Clickable Artifact Pill Card */}
                 {mutatedScene && space && (
@@ -1967,6 +2104,18 @@ export const AgentThreadView: React.FC<AgentThreadViewProps> = ({
                         const segKey = `live_${activeRun.run_id}_${seg.segment_id || sIdx}`;
                         // Auto-collapse finished earlier thought segments when a tool starts, keeping the active thought expanded!
                         const isOpen = openSteps[segKey] ?? !seg.finished;
+                        const charLen = seg.text.length;
+                        const charTag =
+                          charLen >= 1000
+                            ? `${(charLen / 1000).toFixed(1)}k 字`
+                            : `${charLen} 字`;
+                        const boldMatches = Array.from(
+                          seg.text.slice(-1400).matchAll(/\*\*([^*\n]{4,72})\*\*/g)
+                        );
+                        const latestHeading =
+                          boldMatches.length > 0
+                            ? boldMatches[boldMatches.length - 1][1].trim()
+                            : "";
                         return (
                           <div key={segKey} className="step-row">
                             <button
@@ -1987,16 +2136,41 @@ export const AgentThreadView: React.FC<AgentThreadViewProps> = ({
                               {seg.finished && (
                                 <Sparkles size={12.5} style={{ opacity: 0.75, flexShrink: 0 }} />
                               )}
-                              <span>
+                              <span
+                                style={{
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  whiteSpace: "nowrap",
+                                }}
+                              >
                                 {!seg.finished
-                                  ? `正在思考 · 第 ${liveThinkIdx} 段…`
-                                  : `已完成第 ${liveThinkIdx} 段思考`}
+                                  ? `正在思考 · 第 ${liveThinkIdx} 段${
+                                      latestHeading ? ` · ${latestHeading}` : ""
+                                    }`
+                                  : `已完成第 ${liveThinkIdx} 段思考${
+                                      latestHeading ? ` · ${latestHeading}` : ""
+                                    }`}
+                              </span>
+                              <span
+                                className="mono tabular"
+                                style={{
+                                  fontSize: "10.5px",
+                                  opacity: 0.58,
+                                  flexShrink: 0,
+                                  marginLeft: "auto",
+                                }}
+                              >
+                                {charTag}
                               </span>
                             </button>
                             {isOpen && (
                               <div
                                 className="step-detail-box"
-                                style={{ whiteSpace: "pre-wrap" }}
+                                style={{
+                                  whiteSpace: "pre-wrap",
+                                  maxHeight: !seg.finished ? 210 : 340,
+                                  overflowY: "auto",
+                                }}
                               >
                                 {seg.text}
                               </div>

@@ -105,6 +105,8 @@ pub struct BunnyTaskRecord {
     pub id: String,
     pub space_id: i64,
     pub conversation_id: Option<String>,
+    #[serde(default)]
+    pub parent_run_id: Option<String>,
     pub role: String,
     pub subtask_kind: String,
     pub status: String,
@@ -114,6 +116,36 @@ pub struct BunnyTaskRecord {
     pub verifier_score: Option<f64>,
     pub certificate_hash: Option<String>,
     pub report_excerpt: Option<String>,
+    #[serde(default)]
+    pub full_report_text: String,
+    #[serde(default)]
+    pub tool_steps: Value,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentRunJournalRecord {
+    pub run_id: String,
+    pub space_id: i64,
+    pub conversation_id: String,
+    pub cartridge_id: String,
+    pub user_message_id: Option<i64>,
+    pub assistant_message_id: Option<i64>,
+    pub user_prompt: String,
+    pub provider_slug: String,
+    pub model_used: String,
+    pub regime_used: String,
+    pub status: String,
+    pub phase: String,
+    pub step_index: i64,
+    pub thinking_text: String,
+    pub partial_text: String,
+    pub tool_calls: Value,
+    pub subagent_runs: Value,
+    pub timeline_segments: Value,
+    pub last_error: Option<String>,
+    pub retry_count: i64,
+    pub started_at: String,
     pub updated_at: String,
 }
 
@@ -171,6 +203,56 @@ pub struct ComputeNodeRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrinterConnectionSummary {
+    pub id: String,
+    pub name: String,
+    pub brand: String,
+    pub model_code: String,
+    pub host_ip: String,
+    pub serial_number: String,
+    pub access_code_masked: String,
+    pub mqtt_port: u16,
+    pub ftps_port: u16,
+    pub build_x_mm: f64,
+    pub build_y_mm: f64,
+    pub build_z_mm: f64,
+    pub nozzle_mm: f64,
+    pub bed_type: String,
+    pub has_ams: bool,
+    pub slicer_cli_path: Option<String>,
+    pub is_default: bool,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct DecryptedPrinterConnection {
+    pub summary: PrinterConnectionSummary,
+    pub access_code: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpsertPrinterConnectionInput {
+    pub id: Option<String>,
+    pub name: String,
+    pub brand: Option<String>,
+    pub model_code: String,
+    pub host_ip: String,
+    pub serial_number: String,
+    /// Optional when updating an existing printer without changing its LAN Access Code.
+    pub access_code: Option<String>,
+    pub mqtt_port: Option<u16>,
+    pub ftps_port: Option<u16>,
+    pub build_x_mm: Option<f64>,
+    pub build_y_mm: Option<f64>,
+    pub build_z_mm: Option<f64>,
+    pub nozzle_mm: Option<f64>,
+    pub bed_type: Option<String>,
+    pub has_ams: Option<bool>,
+    pub slicer_cli_path: Option<String>,
+    pub is_default: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrajectoryRewardRow {
     pub id: i64,
     pub space_id: i64,
@@ -197,12 +279,17 @@ impl StudioStore {
             std::fs::create_dir_all(parent).map_err(|e| format!("Failed creating DB dir: {e}"))?;
         }
         let conn = Connection::open(db_path).map_err(|e| format!("SQLite open failed: {e}"))?;
-        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")
-            .map_err(|e| format!("SQLite pragma failed: {e}"))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA foreign_keys = ON;",
+        )
+        .map_err(|e| format!("SQLite pragma failed: {e}"))?;
         conn.execute_batch(include_str!("../database/schema.sql"))
             .map_err(|e| format!("SQLite schema migration failed: {e}"))?;
 
-        // Idempotent column upgrades for existing v0.3 databases
+        // Idempotent column upgrades for existing v0.3 - v0.5 databases
         let _ = conn.execute("ALTER TABLE ai_provider_credentials ADD COLUMN account_id TEXT", []);
         let _ = conn.execute(
             "ALTER TABLE ai_provider_credentials ADD COLUMN extra_options_json TEXT NOT NULL DEFAULT '{}'",
@@ -214,16 +301,20 @@ impl StudioStore {
         );
         let _ = conn.execute("ALTER TABLE bunny_tasks ADD COLUMN conversation_id TEXT", []);
         let _ = conn.execute(
+            "ALTER TABLE bunny_tasks ADD COLUMN full_report_text TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE bunny_tasks ADD COLUMN tool_steps_json TEXT NOT NULL DEFAULT '[]'",
+            [],
+        );
+        let _ = conn.execute("ALTER TABLE bunny_tasks ADD COLUMN parent_run_id TEXT", []);
+        let _ = conn.execute(
             "ALTER TABLE trajectory_step_rewards ADD COLUMN space_id INTEGER NOT NULL DEFAULT 1",
             [],
         );
         let _ = conn.execute(
             "ALTER TABLE studio_messages ADD COLUMN timeline_segments_json TEXT NOT NULL DEFAULT '[]'",
-            [],
-        );
-        // Reap any orphaned in-flight subagent tasks from an unclean previous process exit
-        let _ = conn.execute(
-            "UPDATE bunny_tasks SET status = 'cancelled', report_excerpt = COALESCE(report_excerpt, '进程重启已回收旧运行状态') WHERE status IN ('running', 'verifying')",
             [],
         );
 
@@ -232,6 +323,7 @@ impl StudioStore {
             cipher: SecretCipher::from_master_phrase(master_secret),
         };
         store.seed_defaults_if_empty()?;
+        let _ = store.recover_orphaned_runs_on_startup();
         Ok(store)
     }
 
@@ -1519,24 +1611,40 @@ camera((0.52, -0.58, 0.38), (0, 0, 0.15), fov=38)"##,
 
     pub fn upsert_bunny_task(&self, task: &BunnyTaskRecord) -> Result<(), String> {
         let guard = self.conn.lock().unwrap();
+        let steps_str = if task.tool_steps.is_null() {
+            "[]".to_string()
+        } else {
+            task.tool_steps.to_string()
+        };
         guard
             .execute(
                 "INSERT INTO bunny_tasks (
-                    id, space_id, conversation_id, role, subtask_kind, status, model_bound,
-                    raw_goal, stall_stage, verifier_score, certificate_hash, report_excerpt, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, datetime('now'))
+                    id, space_id, conversation_id, parent_run_id, role, subtask_kind, status, model_bound,
+                    raw_goal, stall_stage, verifier_score, certificate_hash, report_excerpt,
+                    full_report_text, tool_steps_json, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, datetime('now'))
                  ON CONFLICT(id) DO UPDATE SET
+                    parent_run_id = COALESCE(excluded.parent_run_id, bunny_tasks.parent_run_id),
                     status = excluded.status,
                     model_bound = excluded.model_bound,
                     stall_stage = excluded.stall_stage,
                     verifier_score = COALESCE(excluded.verifier_score, bunny_tasks.verifier_score),
                     certificate_hash = COALESCE(excluded.certificate_hash, bunny_tasks.certificate_hash),
                     report_excerpt = COALESCE(excluded.report_excerpt, bunny_tasks.report_excerpt),
+                    full_report_text = CASE
+                        WHEN length(excluded.full_report_text) > 0 THEN excluded.full_report_text
+                        ELSE bunny_tasks.full_report_text
+                    END,
+                    tool_steps_json = CASE
+                        WHEN excluded.tool_steps_json != '[]' THEN excluded.tool_steps_json
+                        ELSE bunny_tasks.tool_steps_json
+                    END,
                     updated_at = datetime('now')",
                 params![
                     task.id,
                     task.space_id,
                     task.conversation_id,
+                    task.parent_run_id,
                     task.role,
                     task.subtask_kind,
                     task.status,
@@ -1546,6 +1654,8 @@ camera((0.52, -0.58, 0.38), (0, 0, 0.15), fov=38)"##,
                     task.verifier_score,
                     task.certificate_hash,
                     task.report_excerpt,
+                    task.full_report_text,
+                    steps_str,
                 ],
             )
             .map_err(|e| e.to_string())?;
@@ -1569,27 +1679,32 @@ camera((0.52, -0.58, 0.38), (0, 0, 0.15), fov=38)"##,
         let guard = self.conn.lock().unwrap();
         let mut stmt = guard
             .prepare(
-                "SELECT id, space_id, conversation_id, role, subtask_kind, status, model_bound,
-                        raw_goal, stall_stage, verifier_score, certificate_hash, report_excerpt, updated_at
+                "SELECT id, space_id, conversation_id, parent_run_id, role, subtask_kind, status, model_bound,
+                        raw_goal, stall_stage, verifier_score, certificate_hash, report_excerpt,
+                        full_report_text, tool_steps_json, updated_at
                  FROM bunny_tasks WHERE space_id = ?1 ORDER BY updated_at DESC, rowid DESC LIMIT ?2",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(params![space_id, limit as i64], |r| {
+                let ts_raw: String = r.get::<_, Option<String>>(14)?.unwrap_or_else(|| "[]".into());
                 Ok(BunnyTaskRecord {
                     id: r.get(0)?,
                     space_id: r.get(1)?,
                     conversation_id: r.get(2)?,
-                    role: r.get(3)?,
-                    subtask_kind: r.get(4)?,
-                    status: r.get(5)?,
-                    model_bound: r.get(6)?,
-                    raw_goal: r.get(7)?,
-                    stall_stage: r.get(8)?,
-                    verifier_score: r.get(9)?,
-                    certificate_hash: r.get(10)?,
-                    report_excerpt: r.get(11)?,
-                    updated_at: r.get(12)?,
+                    parent_run_id: r.get(3)?,
+                    role: r.get(4)?,
+                    subtask_kind: r.get(5)?,
+                    status: r.get(6)?,
+                    model_bound: r.get(7)?,
+                    raw_goal: r.get(8)?,
+                    stall_stage: r.get(9)?,
+                    verifier_score: r.get(10)?,
+                    certificate_hash: r.get(11)?,
+                    report_excerpt: r.get(12)?,
+                    full_report_text: r.get::<_, Option<String>>(13)?.unwrap_or_default(),
+                    tool_steps: serde_json::from_str(&ts_raw).unwrap_or_else(|_| json!([])),
+                    updated_at: r.get(15)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -2259,5 +2374,1024 @@ camera((0.52, -0.58, 0.38), (0, 0, 0.15), fov=38)"##,
             })
             .map_err(|e| e.to_string())?;
         Ok(rows.flatten().collect())
+    }
+
+    // ==================== Durable WAL Run Journal & Power-Outage / Crash Recovery ====================
+
+    /// Triggers a passive SQLite WAL checkpoint so recently committed run/subagent milestones are
+    /// flushed into the primary database file without blocking concurrent readers or writers.
+    pub fn checkpoint_wal_passive(&self) {
+        if let Ok(guard) = self.conn.lock() {
+            let _ = guard.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        }
+    }
+
+    pub fn upsert_run_journal(&self, rec: &AgentRunJournalRecord) -> Result<(), String> {
+        let guard = self.conn.lock().unwrap();
+        guard
+            .execute(
+                "INSERT INTO agent_run_journal (
+                    run_id, space_id, conversation_id, cartridge_id, user_message_id,
+                    assistant_message_id, user_prompt, provider_slug, model_used, regime_used,
+                    status, phase, step_index, thinking_text, partial_text,
+                    tool_calls_json, subagent_runs_json, timeline_segments_json,
+                    last_error, retry_count, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, datetime('now'))
+                 ON CONFLICT(run_id) DO UPDATE SET
+                    assistant_message_id = COALESCE(excluded.assistant_message_id, agent_run_journal.assistant_message_id),
+                    provider_slug = CASE WHEN excluded.provider_slug != '' THEN excluded.provider_slug ELSE agent_run_journal.provider_slug END,
+                    model_used = CASE WHEN excluded.model_used != '' THEN excluded.model_used ELSE agent_run_journal.model_used END,
+                    regime_used = CASE WHEN excluded.regime_used != '' THEN excluded.regime_used ELSE agent_run_journal.regime_used END,
+                    status = excluded.status,
+                    phase = excluded.phase,
+                    step_index = excluded.step_index,
+                    thinking_text = excluded.thinking_text,
+                    partial_text = excluded.partial_text,
+                    tool_calls_json = excluded.tool_calls_json,
+                    subagent_runs_json = excluded.subagent_runs_json,
+                    timeline_segments_json = excluded.timeline_segments_json,
+                    last_error = excluded.last_error,
+                    retry_count = excluded.retry_count,
+                    updated_at = datetime('now')",
+                params![
+                    rec.run_id,
+                    rec.space_id,
+                    rec.conversation_id,
+                    rec.cartridge_id,
+                    rec.user_message_id,
+                    rec.assistant_message_id,
+                    rec.user_prompt,
+                    rec.provider_slug,
+                    rec.model_used,
+                    rec.regime_used,
+                    rec.status,
+                    rec.phase,
+                    rec.step_index,
+                    rec.thinking_text,
+                    rec.partial_text,
+                    rec.tool_calls.to_string(),
+                    rec.subagent_runs.to_string(),
+                    rec.timeline_segments.to_string(),
+                    rec.last_error,
+                    rec.retry_count,
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_run_journal_checkpoint(
+        &self,
+        run_id: &str,
+        status: &str,
+        phase: &str,
+        step_index: usize,
+        thinking_text: &str,
+        partial_text: &str,
+        tool_calls: &Value,
+        subagent_runs: &Value,
+        timeline_segments: &Value,
+        assistant_message_id: Option<i64>,
+        last_error: Option<&str>,
+    ) -> Result<(), String> {
+        let guard = self.conn.lock().unwrap();
+        guard
+            .execute(
+                "UPDATE agent_run_journal
+                 SET status = ?2,
+                     phase = ?3,
+                     step_index = ?4,
+                     thinking_text = ?5,
+                     partial_text = ?6,
+                     tool_calls_json = ?7,
+                     subagent_runs_json = ?8,
+                     timeline_segments_json = ?9,
+                     assistant_message_id = COALESCE(?10, assistant_message_id),
+                     last_error = ?11,
+                     updated_at = datetime('now')
+                 WHERE run_id = ?1",
+                params![
+                    run_id,
+                    status,
+                    phase,
+                    step_index as i64,
+                    thinking_text,
+                    partial_text,
+                    tool_calls.to_string(),
+                    subagent_runs.to_string(),
+                    timeline_segments.to_string(),
+                    assistant_message_id,
+                    last_error,
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn get_run_journal(&self, run_id: &str) -> Result<Option<AgentRunJournalRecord>, String> {
+        let guard = self.conn.lock().unwrap();
+        guard
+            .query_row(
+                "SELECT run_id, space_id, conversation_id, cartridge_id, user_message_id,
+                        assistant_message_id, user_prompt, provider_slug, model_used, regime_used,
+                        status, phase, step_index, thinking_text, partial_text,
+                        tool_calls_json, subagent_runs_json, timeline_segments_json,
+                        last_error, retry_count, started_at, updated_at
+                 FROM agent_run_journal WHERE run_id = ?1",
+                params![run_id],
+                Self::map_run_journal_row,
+            )
+            .optional()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn latest_recoverable_run_for_conversation(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Option<AgentRunJournalRecord>, String> {
+        let guard = self.conn.lock().unwrap();
+        guard
+            .query_row(
+                "SELECT run_id, space_id, conversation_id, cartridge_id, user_message_id,
+                        assistant_message_id, user_prompt, provider_slug, model_used, regime_used,
+                        status, phase, step_index, thinking_text, partial_text,
+                        tool_calls_json, subagent_runs_json, timeline_segments_json,
+                        last_error, retry_count, started_at, updated_at
+                 FROM agent_run_journal
+                 WHERE conversation_id = ?1 AND status IN ('interrupted', 'failed')
+                 ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+                params![conversation_id],
+                Self::map_run_journal_row,
+            )
+            .optional()
+            .map_err(|e| e.to_string())
+    }
+
+    fn map_run_journal_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AgentRunJournalRecord> {
+        let tc_s: String = r.get(15)?;
+        let sr_s: String = r.get(16)?;
+        let tl_s: String = r.get(17)?;
+        Ok(AgentRunJournalRecord {
+            run_id: r.get(0)?,
+            space_id: r.get(1)?,
+            conversation_id: r.get(2)?,
+            cartridge_id: r.get(3)?,
+            user_message_id: r.get(4)?,
+            assistant_message_id: r.get(5)?,
+            user_prompt: r.get(6)?,
+            provider_slug: r.get(7)?,
+            model_used: r.get(8)?,
+            regime_used: r.get(9)?,
+            status: r.get(10)?,
+            phase: r.get(11)?,
+            step_index: r.get(12)?,
+            thinking_text: r.get(13)?,
+            partial_text: r.get(14)?,
+            tool_calls: serde_json::from_str(&tc_s).unwrap_or_else(|_| json!([])),
+            subagent_runs: serde_json::from_str(&sr_s).unwrap_or_else(|_| json!([])),
+            timeline_segments: serde_json::from_str(&tl_s).unwrap_or_else(|_| json!([])),
+            last_error: r.get(18)?,
+            retry_count: r.get(19)?,
+            started_at: r.get(20)?,
+            updated_at: r.get(21)?,
+        })
+    }
+
+    pub fn get_studio_message(&self, message_id: i64) -> Result<Option<StudioMessageRecord>, String> {
+        let guard = self.conn.lock().unwrap();
+        guard
+            .query_row(
+                "SELECT id, conversation_id, space_id, role, agent_name, model_used, regime_used,
+                        thinking_text, content_text, tool_calls_json, subagent_runs_json,
+                        verifier_report_json, pending_approvals_json, step_reward, token_usage_json,
+                        is_compacted, created_at, timeline_segments_json
+                 FROM studio_messages WHERE id = ?1",
+                params![message_id],
+                |r| {
+                    let tc_s: String = r.get(9)?;
+                    let sr_s: String = r.get(10)?;
+                    let vr_s: Option<String> = r.get(11)?;
+                    let pa_s: String = r.get(12)?;
+                    let tu_s: String = r.get(14)?;
+                    let tl_s: String =
+                        r.get::<_, Option<String>>(17)?.unwrap_or_else(|| "[]".into());
+                    Ok(StudioMessageRecord {
+                        id: r.get(0)?,
+                        conversation_id: r.get(1)?,
+                        space_id: r.get(2)?,
+                        role: r.get(3)?,
+                        agent_name: r.get(4)?,
+                        model_used: r.get(5)?,
+                        regime_used: r.get(6)?,
+                        thinking_text: r.get(7)?,
+                        content_text: r.get(8)?,
+                        tool_calls: serde_json::from_str(&tc_s).unwrap_or_else(|_| json!([])),
+                        subagent_runs: serde_json::from_str(&sr_s).unwrap_or_else(|_| json!([])),
+                        verifier_report: vr_s.and_then(|s| serde_json::from_str(&s).ok()),
+                        pending_approvals: serde_json::from_str(&pa_s).unwrap_or_else(|_| json!([])),
+                        step_reward: r.get(13)?,
+                        token_usage: serde_json::from_str(&tu_s).unwrap_or_else(|_| json!({})),
+                        timeline_segments: serde_json::from_str(&tl_s).unwrap_or_else(|_| json!([])),
+                        is_compacted: r.get::<_, i64>(15)? != 0,
+                        created_at: r.get(16)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn list_bunny_tasks_for_conversation(
+        &self,
+        space_id: i64,
+        conversation_id: &str,
+    ) -> Result<Vec<BunnyTaskRecord>, String> {
+        let all = self.list_bunny_tasks(space_id, 40)?;
+        Ok(all
+            .into_iter()
+            .filter(|t| t.conversation_id.as_deref() == Some(conversation_id))
+            .collect())
+    }
+
+    /// Synthesizes chronological `timeline_segments` from `thinking_text` + `tool_calls` whenever
+    /// an interrupted/recovered turn had missing or wiped timeline segments.
+    pub fn synthesize_timeline_from_checkpoint(
+        thinking_text: &str,
+        tool_calls: &Value,
+        existing_segments: &Value,
+    ) -> Value {
+        let tc_arr = tool_calls.as_array().cloned().unwrap_or_default();
+        let mut segs = existing_segments.as_array().cloned().unwrap_or_default();
+
+        // Seal any unfinished thinking segment & mark any lingering running tool in existing segments as interrupted
+        for seg in &mut segs {
+            if let Some(obj) = seg.as_object_mut() {
+                match obj.get("kind").and_then(Value::as_str) {
+                    Some("thinking") => {
+                        obj.insert("finished".into(), Value::Bool(true));
+                    }
+                    Some("tool") => {
+                        if obj.get("status").and_then(Value::as_str) == Some("running") {
+                            obj.insert("status".into(), Value::String("failed".into()));
+                            obj.entry("digest")
+                                .or_insert_with(|| Value::String("⚡ 异常中断于此步骤".into()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let existing_tool_count = segs
+            .iter()
+            .filter(|s| s.get("kind").and_then(Value::as_str) == Some("tool"))
+            .count();
+
+        let has_thinking_seg = segs
+            .iter()
+            .any(|s| s.get("kind").and_then(Value::as_str) == Some("thinking"));
+
+        if !has_thinking_seg && !thinking_text.trim().is_empty() {
+            let insert_idx = usize::from(
+                segs.first()
+                    .and_then(|s| s.get("kind"))
+                    .and_then(Value::as_str)
+                    == Some("plan"),
+            );
+            segs.insert(
+                insert_idx,
+                json!({
+                    "kind": "thinking",
+                    "segment_id": "think_0",
+                    "step_index": 0,
+                    "text": thinking_text,
+                    "finished": true,
+                }),
+            );
+        }
+
+        if existing_tool_count < tc_arr.len() {
+            for (idx, tc) in tc_arr.iter().enumerate() {
+                let id = tc
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| format!("tc_rec_{idx}"));
+                let already = segs.iter().any(|s| {
+                    s.get("kind").and_then(Value::as_str) == Some("tool")
+                        && s.get("id").and_then(Value::as_str) == Some(id.as_str())
+                });
+                if already {
+                    continue;
+                }
+                let raw_status = tc
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("completed");
+                let final_status = if raw_status == "running" {
+                    "failed"
+                } else {
+                    raw_status
+                };
+                segs.push(json!({
+                    "kind": "tool",
+                    "id": id,
+                    "name": tc.get("name").and_then(Value::as_str).unwrap_or("tool"),
+                    "arguments": tc.get("arguments").cloned().unwrap_or_else(|| json!({})),
+                    "status": final_status,
+                    "digest": if raw_status == "running" {
+                        Some("⚡ 意外断电/重启时正在执行")
+                    } else {
+                        None
+                    },
+                    "output_preview": tc.get("output_preview").and_then(Value::as_str),
+                }));
+            }
+        }
+
+        Value::Array(segs)
+    }
+
+    /// Boot-time crash / power-outage WAL recovery sweep:
+    /// 1. Transitions orphaned `running` `bunny_tasks` to `interrupted` while preserving their partial/full reports.
+    /// 2. Materializes any orphaned `running` `agent_run_journal` rows into durable assistant messages in
+    ///    `studio_messages` with `recoverable = true` so sudden power loss NEVER leaves a conversation blank.
+    /// 3. Retroactively heals any pre-existing empty-text assistant turns that completed tools (such as a
+    ///    watchdog-interrupted parallel subagent turn) so their full tool cards and 1-Click Resume button appear!
+    pub fn recover_orphaned_runs_on_startup(&self) -> Result<usize, String> {
+        let mut recovered_count = 0usize;
+
+        // 1. Mark orphaned in-flight subagent tasks as `interrupted` without clobbering existing reports
+        {
+            let guard = self.conn.lock().unwrap();
+            let _ = guard.execute(
+                "UPDATE bunny_tasks
+                 SET status = 'interrupted',
+                     report_excerpt = CASE
+                         WHEN report_excerpt IS NULL OR trim(report_excerpt) = ''
+                             THEN '⚡ 检测到意外断电或服务重启中断（已保留阶段检查点）'
+                         ELSE report_excerpt
+                     END,
+                     updated_at = datetime('now')
+                 WHERE status IN ('running', 'verifying')",
+                [],
+            );
+        }
+
+        // 2. Materialize orphaned `running` rows in `agent_run_journal`
+        let orphaned_runs: Vec<AgentRunJournalRecord> = {
+            let guard = self.conn.lock().unwrap();
+            let mut stmt = guard
+                .prepare(
+                    "SELECT run_id, space_id, conversation_id, cartridge_id, user_message_id,
+                            assistant_message_id, user_prompt, provider_slug, model_used, regime_used,
+                            status, phase, step_index, thinking_text, partial_text,
+                            tool_calls_json, subagent_runs_json, timeline_segments_json,
+                            last_error, retry_count, started_at, updated_at
+                     FROM agent_run_journal WHERE status = 'running' ORDER BY rowid ASC",
+                )
+                .map_err(|e| e.to_string())?;
+            let list: Vec<AgentRunJournalRecord> = stmt
+                .query_map([], Self::map_run_journal_row)
+                .map_err(|e| e.to_string())?
+                .flatten()
+                .collect();
+            list
+        };
+
+        for mut run in orphaned_runs {
+            if let Some(arr) = run.tool_calls.as_array_mut() {
+                for tc in arr.iter_mut() {
+                    if tc.get("status").and_then(Value::as_str) == Some("running") {
+                        tc["status"] = json!("failed");
+                    }
+                }
+            }
+            let completed_tools = run
+                .tool_calls
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter(|t| t.get("status").and_then(Value::as_str) == Some("completed"))
+                        .count()
+                })
+                .unwrap_or(0);
+            let healed_timeline = Self::synthesize_timeline_from_checkpoint(
+                &run.thinking_text,
+                &run.tool_calls,
+                &run.timeline_segments,
+            );
+            let recovery_notice = if run.partial_text.trim().is_empty() {
+                format!(
+                    "> ⚡ **检测到意外断电或服务异常重启（已从 SQLite WAL 检查点自动恢复）**\n>\n> 已安全找回本轮推理上下文与 **{completed_tools}** 项已完成工具/子智能体记录。点击下方 **「从断点继续执行」** 即可直接衔接已完成成果继续执行，无需从头重跑。"
+                )
+            } else {
+                format!(
+                    "{}\n\n---\n> ⚡ **检测到意外断电或服务异常重启（已从 SQLite WAL 检查点自动恢复，保留 {completed_tools} 项已完成步骤）** — 点击下方 **「从断点继续执行」** 即可继续完成剩余步骤。",
+                    run.partial_text.trim_end()
+                )
+            };
+
+            let usage_meta = json!({
+                "recoverable": true,
+                "recoverable_run_id": run.run_id,
+                "recovery_kind": "power_or_crash",
+                "salvaged_tools": completed_tools,
+                "steps": run.step_index,
+            });
+
+            let msg_id = if let Some(existing_mid) = run.assistant_message_id {
+                let guard = self.conn.lock().unwrap();
+                let _ = guard.execute(
+                    "UPDATE studio_messages
+                     SET regime_used = 'InterruptedCheckpoint',
+                         thinking_text = ?2,
+                         content_text = ?3,
+                         tool_calls_json = ?4,
+                         subagent_runs_json = ?5,
+                         token_usage_json = ?6,
+                         timeline_segments_json = ?7
+                     WHERE id = ?1",
+                    params![
+                        existing_mid,
+                        run.thinking_text,
+                        recovery_notice,
+                        run.tool_calls.to_string(),
+                        run.subagent_runs.to_string(),
+                        usage_meta.to_string(),
+                        healed_timeline.to_string(),
+                    ],
+                );
+                existing_mid
+            } else {
+                self.append_studio_message_with_timeline(
+                    &run.conversation_id,
+                    run.space_id,
+                    "assistant",
+                    "DirectorBunny",
+                    if run.model_used.is_empty() {
+                        "recovered-checkpoint"
+                    } else {
+                        &run.model_used
+                    },
+                    "InterruptedCheckpoint",
+                    &run.thinking_text,
+                    &recovery_notice,
+                    &run.tool_calls,
+                    &run.subagent_runs,
+                    None,
+                    &json!([]),
+                    0.0,
+                    &usage_meta,
+                    &healed_timeline,
+                )?
+            };
+
+            self.update_run_journal_checkpoint(
+                &run.run_id,
+                "interrupted",
+                "interrupted",
+                run.step_index.max(0) as usize,
+                &run.thinking_text,
+                &recovery_notice,
+                &run.tool_calls,
+                &run.subagent_runs,
+                &healed_timeline,
+                Some(msg_id),
+                Some("Power outage or unclean process exit recovered from SQLite WAL"),
+            )?;
+            recovered_count += 1;
+        }
+
+        // 3. Retroactively heal any pre-existing empty-content assistant messages that finished tools
+        //    (e.g., watchdog-interrupted parallel subagent turns where `content_text` was saved as `""`!)
+        let broken_msgs: Vec<(i64, i64, String, String, String, String, String)> = {
+            let guard = self.conn.lock().unwrap();
+            let mut stmt = guard
+                .prepare(
+                    "SELECT id, space_id, conversation_id, thinking_text, tool_calls_json,
+                            timeline_segments_json, token_usage_json
+                     FROM studio_messages
+                     WHERE role = 'assistant'
+                       AND trim(content_text) = ''
+                       AND pending_approvals_json = '[]'
+                       AND (length(trim(thinking_text)) > 0 OR tool_calls_json != '[]')",
+                )
+                .map_err(|e| e.to_string())?;
+            let list: Vec<(i64, i64, String, String, String, String, String)> = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get::<_, Option<String>>(5)?.unwrap_or_else(|| "[]".into()),
+                        r.get(6)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?
+                .flatten()
+                .collect();
+            list
+        };
+
+        for (mid, _sid, _cid, think_s, tc_s, tl_s, tu_s) in broken_msgs {
+            let tcs: Value = serde_json::from_str(&tc_s).unwrap_or_else(|_| json!([]));
+            let tls: Value = serde_json::from_str(&tl_s).unwrap_or_else(|_| json!([]));
+            let mut tu: Value = serde_json::from_str(&tu_s).unwrap_or_else(|_| json!({}));
+            let healed_tl = Self::synthesize_timeline_from_checkpoint(&think_s, &tcs, &tls);
+            let done_cnt = tcs.as_array().map(Vec::len).unwrap_or(0);
+            let healed_notice = format!(
+                "> ⚡ **检测到上一轮长耗时子任务在汇总前中断（已自动恢复全部 {done_cnt} 项工具与子智能体检查点）**\n>\n> 上方步骤卡片中的并行子智能体与技能调研均已执行完毕。点击下方 **「从断点继续执行」** 即可直接衔接已完成成果完成最终组装与渲染。"
+            );
+            if let Some(obj) = tu.as_object_mut() {
+                obj.insert("recoverable".into(), Value::Bool(true));
+                obj.insert("recoverable_message_id".into(), json!(mid));
+                obj.insert("recovery_kind".into(), json!("interrupted_checkpoint"));
+                obj.insert("salvaged_tools".into(), json!(done_cnt));
+            }
+            let guard = self.conn.lock().unwrap();
+            let _ = guard.execute(
+                "UPDATE studio_messages
+                 SET regime_used = CASE WHEN regime_used = '' THEN 'InterruptedCheckpoint' ELSE regime_used END,
+                     content_text = ?2,
+                     timeline_segments_json = ?3,
+                     token_usage_json = ?4
+                 WHERE id = ?1",
+                params![
+                    mid,
+                    healed_notice,
+                    healed_tl.to_string(),
+                    tu.to_string(),
+                ],
+            );
+            recovered_count += 1;
+        }
+
+        if recovered_count > 0 {
+            self.checkpoint_wal_passive();
+        }
+        Ok(recovered_count)
+    }
+
+    // =========================================================================
+    // 3D Printer Encrypted Vault (`printer_connections` — Bambu Lab P2S / LAN)
+    // =========================================================================
+
+    pub fn upsert_printer_connection(
+        &self,
+        input: &UpsertPrinterConnectionInput,
+    ) -> Result<PrinterConnectionSummary, String> {
+        let host = input.host_ip.trim();
+        let serial = input.serial_number.trim();
+        if host.is_empty() {
+            return Err("打印机局域网 IP 不能为空".into());
+        }
+        if serial.is_empty() {
+            return Err("打印机序列号 (Serial Number，如 01P... / 03W...) 不能为空".into());
+        }
+
+        let id = input
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("printer_{}", &Uuid::new_v4().simple().to_string()[..8]));
+
+        let (def_x, def_y, def_z) = match input.model_code.trim().to_ascii_uppercase().as_str() {
+            "A1_MINI" | "A1MINI" => (180.0, 180.0, 180.0),
+            "H2D" => (350.0, 320.0, 325.0),
+            _ => (256.0, 256.0, 256.0), // Bambu Lab P2S / P1S / X1C / A1 standard 256x256x256 mm
+        };
+
+        let guard = self.conn.lock().unwrap();
+        let existing_blob: Option<Vec<u8>> = guard
+            .query_row(
+                "SELECT encrypted_access_code FROM printer_connections WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("Failed checking existing printer: {e}"))?;
+
+        let encrypted_code = match input
+            .access_code
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw_code) => self.cipher.encrypt(raw_code)?,
+            None => existing_blob.ok_or_else(|| {
+                "首次添加拓竹打印机必须填入局域网访问码 (8 位 Access Code)".to_string()
+            })?,
+        };
+
+        let is_def = input.is_default.unwrap_or(true);
+        if is_def {
+            let _ = guard.execute("UPDATE printer_connections SET is_default = 0", []);
+        }
+
+        let brand = input
+            .brand
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Bambu Lab");
+        let name = if input.name.trim().is_empty() {
+            format!("{brand} {} ({host})", input.model_code.trim())
+        } else {
+            input.name.trim().to_string()
+        };
+        let mqtt_port = input.mqtt_port.unwrap_or(8883);
+        let ftps_port = input.ftps_port.unwrap_or(990);
+        let bx = input.build_x_mm.unwrap_or(def_x).clamp(80.0, 1000.0);
+        let by = input.build_y_mm.unwrap_or(def_y).clamp(80.0, 1000.0);
+        let bz = input.build_z_mm.unwrap_or(def_z).clamp(80.0, 1000.0);
+        let nozzle = input.nozzle_mm.unwrap_or(0.4).clamp(0.1, 1.6);
+        let bed = input
+            .bed_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Textured PEI Plate");
+        let has_ams = input.has_ams.unwrap_or(true);
+        let cli_path = input
+            .slicer_cli_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        guard
+            .execute(
+                "INSERT INTO printer_connections (
+                    id, name, brand, model_code, host_ip, serial_number, encrypted_access_code,
+                    mqtt_port, ftps_port, build_x_mm, build_y_mm, build_z_mm, nozzle_mm,
+                    bed_type, has_ams, slicer_cli_path, is_default, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, datetime('now'))
+                ON CONFLICT(id) DO UPDATE SET
+                    name = excluded.name,
+                    brand = excluded.brand,
+                    model_code = excluded.model_code,
+                    host_ip = excluded.host_ip,
+                    serial_number = excluded.serial_number,
+                    encrypted_access_code = excluded.encrypted_access_code,
+                    mqtt_port = excluded.mqtt_port,
+                    ftps_port = excluded.ftps_port,
+                    build_x_mm = excluded.build_x_mm,
+                    build_y_mm = excluded.build_y_mm,
+                    build_z_mm = excluded.build_z_mm,
+                    nozzle_mm = excluded.nozzle_mm,
+                    bed_type = excluded.bed_type,
+                    has_ams = excluded.has_ams,
+                    slicer_cli_path = excluded.slicer_cli_path,
+                    is_default = excluded.is_default,
+                    updated_at = datetime('now')",
+                params![
+                    id,
+                    name,
+                    brand,
+                    input.model_code.trim().to_ascii_uppercase(),
+                    host,
+                    serial,
+                    encrypted_code,
+                    i64::from(mqtt_port),
+                    i64::from(ftps_port),
+                    bx,
+                    by,
+                    bz,
+                    nozzle,
+                    bed,
+                    i64::from(has_ams),
+                    cli_path,
+                    i64::from(is_def),
+                ],
+            )
+            .map_err(|e| format!("Failed saving printer connection: {e}"))?;
+        drop(guard);
+
+        self.decrypt_printer_connection(Some(&id))?
+            .map(|d| d.summary)
+            .ok_or_else(|| "Failed reading back saved printer connection".into())
+    }
+
+    pub fn list_printer_connections(&self) -> Result<Vec<PrinterConnectionSummary>, String> {
+        let guard = self.conn.lock().unwrap();
+        let mut stmt = guard
+            .prepare(
+                "SELECT id, name, brand, model_code, host_ip, serial_number, encrypted_access_code,
+                        mqtt_port, ftps_port, build_x_mm, build_y_mm, build_z_mm, nozzle_mm,
+                        bed_type, has_ams, slicer_cli_path, is_default, updated_at
+                 FROM printer_connections
+                 ORDER BY is_default DESC, updated_at DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                let enc: Vec<u8> = r.get(6)?;
+                let masked = self
+                    .cipher
+                    .decrypt(&enc)
+                    .map(|s| mask_secret(&s))
+                    .unwrap_or_else(|_| "••••••••".into());
+                Ok(PrinterConnectionSummary {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    brand: r.get(2)?,
+                    model_code: r.get(3)?,
+                    host_ip: r.get(4)?,
+                    serial_number: r.get(5)?,
+                    access_code_masked: masked,
+                    mqtt_port: r.get::<_, i64>(7)?.clamp(1, 65535) as u16,
+                    ftps_port: r.get::<_, i64>(8)?.clamp(1, 65535) as u16,
+                    build_x_mm: r.get(9)?,
+                    build_y_mm: r.get(10)?,
+                    build_z_mm: r.get(11)?,
+                    nozzle_mm: r.get(12)?,
+                    bed_type: r.get(13)?,
+                    has_ams: r.get::<_, i64>(14)? != 0,
+                    slicer_cli_path: r.get(15)?,
+                    is_default: r.get::<_, i64>(16)? != 0,
+                    updated_at: r.get(17)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for item in rows.flatten() {
+            out.push(item);
+        }
+        Ok(out)
+    }
+
+    pub fn decrypt_printer_connection(
+        &self,
+        printer_id: Option<&str>,
+    ) -> Result<Option<DecryptedPrinterConnection>, String> {
+        let guard = self.conn.lock().unwrap();
+        let sql = if printer_id.map(str::trim).is_some_and(|s| !s.is_empty()) {
+            "SELECT id, name, brand, model_code, host_ip, serial_number, encrypted_access_code,
+                    mqtt_port, ftps_port, build_x_mm, build_y_mm, build_z_mm, nozzle_mm,
+                    bed_type, has_ams, slicer_cli_path, is_default, updated_at
+             FROM printer_connections WHERE id = ?1 LIMIT 1"
+        } else {
+            "SELECT id, name, brand, model_code, host_ip, serial_number, encrypted_access_code,
+                    mqtt_port, ftps_port, build_x_mm, build_y_mm, build_z_mm, nozzle_mm,
+                    bed_type, has_ams, slicer_cli_path, is_default, updated_at
+             FROM printer_connections ORDER BY is_default DESC, updated_at DESC LIMIT 1"
+        };
+
+        let mapper = |r: &rusqlite::Row<'_>| -> rusqlite::Result<(PrinterConnectionSummary, Vec<u8>)> {
+            let enc: Vec<u8> = r.get(6)?;
+            Ok((
+                PrinterConnectionSummary {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    brand: r.get(2)?,
+                    model_code: r.get(3)?,
+                    host_ip: r.get(4)?,
+                    serial_number: r.get(5)?,
+                    access_code_masked: String::new(),
+                    mqtt_port: r.get::<_, i64>(7)?.clamp(1, 65535) as u16,
+                    ftps_port: r.get::<_, i64>(8)?.clamp(1, 65535) as u16,
+                    build_x_mm: r.get(9)?,
+                    build_y_mm: r.get(10)?,
+                    build_z_mm: r.get(11)?,
+                    nozzle_mm: r.get(12)?,
+                    bed_type: r.get(13)?,
+                    has_ams: r.get::<_, i64>(14)? != 0,
+                    slicer_cli_path: r.get(15)?,
+                    is_default: r.get::<_, i64>(16)? != 0,
+                    updated_at: r.get(17)?,
+                },
+                enc,
+            ))
+        };
+
+        let found = if let Some(pid) = printer_id.map(str::trim).filter(|s| !s.is_empty()) {
+            guard.query_row(sql, params![pid], mapper).optional()
+        } else {
+            guard.query_row(sql, [], mapper).optional()
+        }
+        .map_err(|e| format!("Printer lookup failed: {e}"))?;
+
+        let Some((mut summary, enc)) = found else {
+            return Ok(None);
+        };
+        let raw_code = self.cipher.decrypt(&enc)?;
+        summary.access_code_masked = mask_secret(&raw_code);
+        Ok(Some(DecryptedPrinterConnection {
+            summary,
+            access_code: raw_code,
+        }))
+    }
+
+    pub fn delete_printer_connection(&self, printer_id: &str) -> Result<bool, String> {
+        let guard = self.conn.lock().unwrap();
+        let rows = guard
+            .execute(
+                "DELETE FROM printer_connections WHERE id = ?1",
+                params![printer_id.trim()],
+            )
+            .map_err(|e| format!("Failed deleting printer connection: {e}"))?;
+        Ok(rows > 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_power_outage_wal_journal_crash_sweep_and_retroactive_empty_turn_heal() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "omnirattle_wal_recovery_test_{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let db_path = tmp_dir.join("power_loss_test.sqlite3");
+
+        // Phase 1: Simulate an active 3D Robotic Arm run with 2 subagents + mid-turn power loss!
+        let conv_id: String;
+        {
+            let store = StudioStore::open(&db_path, "test_master_secret_123").unwrap();
+            let conv = store.ensure_default_conversation(1).unwrap();
+            conv_id = conv.id.clone();
+
+            let user_mid = store
+                .append_studio_message(
+                    &conv_id,
+                    1,
+                    "user",
+                    "User",
+                    "",
+                    "",
+                    "",
+                    "设计一套 DIY 5轴电路焊接机械臂与防静电焊接工作台",
+                    &json!([]),
+                    &json!([]),
+                    None,
+                    &json!([]),
+                    0.0,
+                    &json!({}),
+                )
+                .unwrap();
+
+            // Subagent A completed and persisted full `.pipe` source code; Subagent B was still running when power failed!
+            let full_arm_pipe = "render(frames=1, size=(640,640), spp=32)\narm_base = cyl(0.06, 0.03) | mat(\"aluminum\")\n";
+            store
+                .upsert_bunny_task(&BunnyTaskRecord {
+                    id: "sub_arm_a".into(),
+                    space_id: 1,
+                    conversation_id: Some(conv_id.clone()),
+                    parent_run_id: Some("run_powerloss_01".into()),
+                    role: "sculptor".into(),
+                    subtask_kind: "构建5轴焊接机械臂主体".into(),
+                    status: "completed".into(),
+                    model_bound: "gemini-4-carbon-high".into(),
+                    raw_goal: "Build 5-DOF arm".into(),
+                    stall_stage: 0,
+                    verifier_score: Some(0.96),
+                    certificate_hash: None,
+                    report_excerpt: Some("Verified 5-DOF arm".into()),
+                    full_report_text: full_arm_pipe.repeat(30), // > 2KB untruncated report!
+                    tool_steps: json!([{ "tool": "subagent_run_js_ptc", "status": "completed", "summary": "WT=ok" }]),
+                    updated_at: "now".into(),
+                })
+                .unwrap();
+
+            store
+                .upsert_bunny_task(&BunnyTaskRecord {
+                    id: "sub_bench_b".into(),
+                    space_id: 1,
+                    conversation_id: Some(conv_id.clone()),
+                    parent_run_id: Some("run_powerloss_01".into()),
+                    role: "sculptor".into(),
+                    subtask_kind: "构建防静电工作台与夹具".into(),
+                    status: "running".into(),
+                    model_bound: "gemini-4-carbon-high".into(),
+                    raw_goal: "Build ESD workbench".into(),
+                    stall_stage: 0,
+                    verifier_score: None,
+                    certificate_hash: None,
+                    report_excerpt: Some("第 3 步：执行 `subagent_run_js_ptc`…".into()),
+                    full_report_text: String::new(),
+                    tool_steps: json!([{ "tool": "subagent_read_spec", "status": "completed", "summary": "core" }]),
+                    updated_at: "now".into(),
+                })
+                .unwrap();
+
+            // Write mid-turn WAL journal checkpoint right before simulated sudden power outage
+            store
+                .upsert_run_journal(&AgentRunJournalRecord {
+                    run_id: "run_powerloss_01".into(),
+                    space_id: 1,
+                    conversation_id: conv_id.clone(),
+                    cartridge_id: "3d-studio".into(),
+                    user_message_id: Some(user_mid),
+                    assistant_message_id: None,
+                    user_prompt: "设计一套 DIY 5轴电路焊接机械臂与防静电焊接工作台".into(),
+                    provider_slug: "antigravity-oauth".into(),
+                    model_used: "gemini-4-carbon-high".into(),
+                    regime_used: "Swarm".into(),
+                    status: "running".into(),
+                    phase: "executing_tools".into(),
+                    step_index: 3,
+                    thinking_text: "先加载机械建模规范，再并行启动两个 Sculptor 子智能体。".into(),
+                    partial_text: String::new(),
+                    tool_calls: json!([
+                        { "id": "tc_1", "name": "load_skill", "arguments": {"name":"mechanical-cad-printing"}, "status": "completed", "output_preview": "ok" },
+                        { "id": "tc_2", "name": "spawn_parallel_subagents", "arguments": {"tasks":[{"title":"A"},{"title":"B"}]}, "status": "running" }
+                    ]),
+                    subagent_runs: json!([]),
+                    timeline_segments: json!([]),
+                    last_error: None,
+                    retry_count: 0,
+                    started_at: "now".into(),
+                    updated_at: "now".into(),
+                })
+                .unwrap();
+
+            // Also insert a pre-existing blank-text watchdog-interrupted turn (exact replica of Space #22 Msg #61!)
+            let conv2 = store.create_conversation(1, "历史机械臂会话").unwrap();
+            store
+                .append_studio_message_with_timeline(
+                    &conv2.id,
+                    1,
+                    "assistant",
+                    "DirectorBunny",
+                    "gemini-4-carbon-high",
+                    "Swarm",
+                    "完成了并行子任务规划。",
+                    "", // Empty content_text!
+                    &json!([
+                        { "id": "c_old_1", "name": "load_skill", "arguments": {}, "status": "completed", "output_preview": "ok" },
+                        { "id": "c_old_2", "name": "spawn_parallel_subagents", "arguments": {}, "status": "completed", "output_preview": "{\"ok\":true}" }
+                    ]),
+                    &json!([]),
+                    None,
+                    &json!([]),
+                    0.0,
+                    &json!({ "steps": 3 }),
+                    &json!([{ "kind": "thinking", "segment_id": "think_0", "step_index": 0, "text": "完成了并行子任务规划。", "finished": true }]),
+                )
+                .unwrap();
+            store.checkpoint_wal_passive();
+        } // <-- Simulated sudden power cut (`StudioStore` dropped while `run_powerloss_01` & `sub_bench_b` are still `running`!)
+
+        // Phase 2: Reboot `StudioStore::open` on the same database and verify full automatic WAL recovery!
+        let rebooted = StudioStore::open(&db_path, "test_master_secret_123").unwrap();
+
+        let rec_journal = rebooted
+            .get_run_journal("run_powerloss_01")
+            .unwrap()
+            .expect("journal row preserved");
+        assert_eq!(rec_journal.status, "interrupted");
+        assert!(rec_journal.assistant_message_id.is_some());
+
+        // Verify completed Subagent A's full >2KB `.pipe` report survived 100% untruncated, and Subagent B moved to `interrupted`!
+        let tasks = rebooted
+            .list_bunny_tasks_for_conversation(1, &conv_id)
+            .unwrap();
+        let task_a = tasks.iter().find(|t| t.id == "sub_arm_a").unwrap();
+        let task_b = tasks.iter().find(|t| t.id == "sub_bench_b").unwrap();
+        assert_eq!(task_a.status, "completed");
+        assert!(task_a.full_report_text.len() > 1500);
+        assert_eq!(task_b.status, "interrupted");
+
+        // Verify materialized assistant recovery message in `conv_id`
+        let msgs = rebooted.list_studio_messages(&conv_id, false).unwrap();
+        assert_eq!(msgs.len(), 2, "user message + materialized WAL recovery assistant message");
+        let assistant_msg = &msgs[1];
+        assert_eq!(assistant_msg.regime_used, "InterruptedCheckpoint");
+        assert!(assistant_msg.content_text.contains("从断点继续执行"));
+        assert_eq!(assistant_msg.token_usage["recoverable"], json!(true));
+        assert_eq!(
+            assistant_msg.token_usage["recoverable_run_id"],
+            json!("run_powerloss_01")
+        );
+        // Timeline segments must include 1 thinking + 2 tool cards (`tc_1` completed, `tc_2` failed due to power loss)
+        let segs = assistant_msg.timeline_segments.as_array().unwrap();
+        assert_eq!(segs.len(), 3);
+        assert_eq!(segs[1]["status"], json!("completed"));
+        assert_eq!(segs[2]["status"], json!("failed"));
+
+        // Verify retroactive healing of `conv2`'s empty-content watchdog turn!
+        let all_convs = rebooted.list_conversations(1).unwrap();
+        let conv2_rec = all_convs
+            .iter()
+            .find(|c| c.title == "历史机械臂会话")
+            .unwrap();
+        let conv2_msgs = rebooted.list_studio_messages(&conv2_rec.id, false).unwrap();
+        assert!(!conv2_msgs[0].content_text.trim().is_empty());
+        assert_eq!(conv2_msgs[0].token_usage["recoverable"], json!(true));
+        assert_eq!(
+            conv2_msgs[0].timeline_segments.as_array().unwrap().len(),
+            3,
+            "1 thinking + 2 backfilled tool cards!"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

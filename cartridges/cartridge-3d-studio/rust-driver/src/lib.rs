@@ -143,6 +143,7 @@ impl Cartridge3dStudio {
         tokio::fs::create_dir_all(out_dir)
             .await
             .map_err(|e| format!("Failed creating batch dir: {e}"))?;
+        let normalized_script = normalize_bob_pipe_precedence(pipe_script);
 
         let bob = self.resolve_bob_binary(false);
         let mut cmd = Command::new(&bob);
@@ -159,7 +160,7 @@ impl Cartridge3dStudio {
             .map_err(|e| format!("Failed spawning bob batch: {e}"))?;
         if let Some(mut stdin) = child.stdin.take() {
             stdin
-                .write_all(pipe_script.as_bytes())
+                .write_all(normalized_script.as_bytes())
                 .await
                 .map_err(|e| format!("Failed writing pipe script to bob stdin: {e}"))?;
         }
@@ -182,6 +183,7 @@ impl Cartridge3dStudio {
         &self,
         pipe_script: &str,
     ) -> Result<(Vec<BobPartReport>, Value), String> {
+        let normalized_script = normalize_bob_pipe_precedence(pipe_script);
         let bob = self.resolve_bob_binary(false);
         let mut cmd = Command::new(&bob);
         cmd.arg("eval")
@@ -194,7 +196,7 @@ impl Cartridge3dStudio {
             .spawn()
             .map_err(|e| format!("Failed spawning bob visibility audit: {e}"))?;
         if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(pipe_script.as_bytes()).await;
+            let _ = stdin.write_all(normalized_script.as_bytes()).await;
         }
         let out = child
             .wait_with_output()
@@ -204,11 +206,11 @@ impl Cartridge3dStudio {
         let parsed: Value = serde_json::from_str(stdout_str.trim())
             .map_err(|e| format!("Invalid bob --visibility JSON: {e}"))?;
         if !parsed.get("ok").and_then(Value::as_bool).unwrap_or(false) {
-            return Err(parsed
+            let raw_err = parsed
                 .get("error")
                 .and_then(Value::as_str)
-                .unwrap_or("bob eval failed")
-                .to_string());
+                .unwrap_or("bob eval failed");
+            return Err(format_bob_error_with_context(&normalized_script, raw_err));
         }
 
         let vis_parts = parsed
@@ -263,11 +265,12 @@ impl Cartridge3dStudio {
             "3mf" => "3mf",
             _ => "glb",
         };
+        let normalized_script = normalize_bob_pipe_precedence(pipe_script);
         // 3MF requires units() in mm if not already set
-        let effective_script = if fmt == "3mf" && !pipe_script.contains("units(") {
-            format!("units(\"mm\")\n{pipe_script}")
+        let effective_script = if fmt == "3mf" && !normalized_script.contains("units(") {
+            format!("units(\"mm\")\n{normalized_script}")
         } else {
-            pipe_script.to_string()
+            normalized_script
         };
 
         let bob = self.resolve_bob_binary(false);
@@ -304,7 +307,9 @@ impl Cartridge3dStudio {
         Ok(meta.len())
     }
 
-    /// Renders a local lightweight preview or full still frame using `bob` or `bob-gpu`.
+    /// Renders a local preview or full HD/2K/4K still frame using `bob-gpu` (or `bob` CPU fallback).
+    /// When `preview_fast` is `true`, uses adaptive HD (`1024x768` / `1280x720` @ `20 spp` on GPU, `720x540` @ `12 spp` on CPU)
+    /// rather than Bob's legacy `400px @ 8spp` `--preview` thumbnail!
     pub async fn render_local(
         &self,
         pipe_script: &str,
@@ -315,14 +320,25 @@ impl Cartridge3dStudio {
         if let Some(parent) = output_media_path.parent() {
             let _ = tokio::fs::create_dir_all(parent).await;
         }
+        let normalized_script = normalize_bob_pipe_precedence(pipe_script);
         let t0 = Instant::now();
         let bob = self.resolve_bob_binary(prefer_gpu);
+        let has_gpu_bin = prefer_gpu
+            && bob
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.contains("gpu"));
+        let (pw, ph, pspp) = resolve_adaptive_render_budget(&normalized_script, preview_fast, has_gpu_bin);
         let mut cmd = Command::new(&bob);
-        cmd.arg("eval").arg("-q");
-        if preview_fast {
-            cmd.arg("--preview");
-        }
-        cmd.arg("--render")
+        cmd.arg("eval")
+            .arg("-q")
+            .arg("--frames")
+            .arg("1")
+            .arg("--size")
+            .arg(format!("{pw}x{ph}"))
+            .arg("--spp")
+            .arg(pspp.to_string())
+            .arg("--render")
             .arg(output_media_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -332,7 +348,7 @@ impl Cartridge3dStudio {
             .spawn()
             .map_err(|e| format!("Failed spawning bob render: {e}"))?;
         if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(pipe_script.as_bytes()).await;
+            let _ = stdin.write_all(normalized_script.as_bytes()).await;
         }
         let out = child
             .wait_with_output()
@@ -347,8 +363,11 @@ impl Cartridge3dStudio {
         Ok(t0.elapsed().as_millis() as u64)
     }
 
-    /// Renders a 4-angle (`camera`, `front`, `right`, `top`) diagnostic contact sheet for zero-trust
-    /// multimodal visual inspection by `AdversarialVerifierAgent` and the Web Studio IDE!
+    /// Renders a 4-angle (`camera`, `front`, `right`, `top`) HD diagnostic contact sheet for zero-trust
+    /// multimodal visual inspection by `AdversarialVerifierAgent`, `DirectorBunnyAgent`, and the Web Studio IDE!
+    /// Automatically excludes giant backdrop parts (`skyline*`, `ground*`, `terrain*`) and neutralizes distant
+    /// `fog=` in orthographic/diagnostic panels so large multi-scale scenes (like a 187m metro train inside a
+    /// 620m city skyline) are framed tightly and crisply instead of rendering distant grey fog!
     pub async fn render_4view_contact_sheet(
         &self,
         space_id: u64,
@@ -362,46 +381,103 @@ impl Cartridge3dStudio {
             .await
             .map_err(|e| format!("Failed creating contact sheet dir: {e}"))?;
         let t0 = Instant::now();
-        let px = panel_px.clamp(200, 640);
-        let samples = spp.clamp(4, 64);
+        let px = panel_px.clamp(220, 1024);
+        let samples = spp.clamp(6, 96);
 
-        // Strip explicit `camera(...)` and `frames=` for the 3 canonical orthographic/framing views
-        // so `view=front`, `view=right`, and `view=top` frame the entire assembly cleanly!
-        let stripped_for_ortho: String = pipe_script
-            .lines()
-            .filter(|line| {
-                let tr = line.trim_start();
-                !tr.starts_with("camera(") && !tr.starts_with("photo(")
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+        let normalized_script = normalize_bob_pipe_precedence(pipe_script);
+        let pipe_script = normalized_script.as_str();
 
-        let views = [
-            (
-                "camera",
-                format!(
-                    "{pipe_script}\nrender(frames=1, size=({px}, {px}), spp={samples})"
+        // Inspect parts once (~25ms) so we can frame the Primary Subject tightly (ignoring 600m skylines/grounds!)
+        let part_reports = self
+            .inspect_parts_and_visibility(pipe_script)
+            .await
+            .map(|(p, _)| p)
+            .unwrap_or_default();
+        let (subj_min, subj_max, _excluded_backdrops) = compute_primary_subject_bounds(&part_reports);
+        let diag_base = strip_fog_and_camera_for_diagnostic_view(pipe_script);
+
+        let sx = (subj_max[0] - subj_min[0]).max(0.04);
+        let sy = (subj_max[1] - subj_min[1]).max(0.04);
+        let sz = (subj_max[2] - subj_min[2]).max(0.04);
+        let cross_span = sy.max(sz);
+        // If subject is a long train / bridge / corridor (sx > 4.5 * cross_span), focus the front/lead section
+        // so details (windows, bogies, doors, nose) occupy >40% of the frame instead of a 10px horizon line!
+        let (focus_cx, eff_sx) = if sx > cross_span * 4.5 {
+            let window_x = (cross_span * 3.8).min(sx);
+            (subj_max[0] - window_x * 0.48, window_x)
+        } else {
+            (0.5 * (subj_min[0] + subj_max[0]), sx)
+        };
+        let focus_cy = 0.5 * (subj_min[1] + subj_max[1]);
+        let focus_cz = 0.5 * (subj_min[2] + subj_max[2]);
+
+        let front_span = eff_sx.max(sz);
+        let front_dist = (front_span * 1.65).max(0.18);
+        let right_span = sy.max(sz);
+        let right_dist = (right_span * 1.75).max(0.18);
+        let right_x = if sx > cross_span * 4.5 {
+            subj_max[0] + right_dist
+        } else {
+            focus_cx + eff_sx * 0.5 + right_dist
+        };
+        let top_span = eff_sx.max(sy);
+        let top_dist = (top_span * 1.65).max(0.22);
+
+        let use_explicit_subject_cams = !part_reports.is_empty();
+        let views = if use_explicit_subject_cams {
+            [
+                (
+                    "camera",
+                    format!(
+                        "{pipe_script}\nrender(frames=1, size=({px}, {px}), spp={samples}, bounces=4, denoise=true)"
+                    ),
                 ),
-            ),
-            (
-                "front",
-                format!(
-                    "{stripped_for_ortho}\nrender(frames=1, size=({px}, {px}), spp={samples}, view=front)"
+                (
+                    "front",
+                    format!(
+                        "{diag_base}\ncamera(({:.4}, {:.4}, {:.4}), ({focus_cx:.4}, {focus_cy:.4}, {focus_cz:.4}), fov=36)\nrender(frames=1, size=({px}, {px}), spp={samples}, bounces=4, denoise=true)",
+                        focus_cx,
+                        subj_min[1] - front_dist,
+                        focus_cz + sz * 0.12
+                    ),
                 ),
-            ),
-            (
-                "right",
-                format!(
-                    "{stripped_for_ortho}\nrender(frames=1, size=({px}, {px}), spp={samples}, view=right)"
+                (
+                    "right",
+                    format!(
+                        "{diag_base}\ncamera(({right_x:.4}, {focus_cy:.4}, {:.4}), ({:.4}, {focus_cy:.4}, {focus_cz:.4}), fov=36)\nrender(frames=1, size=({px}, {px}), spp={samples}, bounces=4, denoise=true)",
+                        focus_cz + sz * 0.10,
+                        if sx > cross_span * 4.5 { subj_max[0] - cross_span * 0.6 } else { focus_cx }
+                    ),
                 ),
-            ),
-            (
-                "top",
-                format!(
-                    "{stripped_for_ortho}\nrender(frames=1, size=({px}, {px}), spp={samples}, view=top)"
+                (
+                    "top",
+                    format!(
+                        "{diag_base}\ncamera(({focus_cx:.4}, {:.4}, {:.4}), ({focus_cx:.4}, {focus_cy:.4}, {focus_cz:.4}), fov=38)\nrender(frames=1, size=({px}, {px}), spp={samples}, bounces=4, denoise=true)",
+                        focus_cy - 0.001,
+                        subj_max[2] + top_dist
+                    ),
                 ),
-            ),
-        ];
+            ]
+        } else {
+            [
+                (
+                    "camera",
+                    format!("{pipe_script}\nrender(frames=1, size=({px}, {px}), spp={samples}, denoise=true)"),
+                ),
+                (
+                    "front",
+                    format!("{diag_base}\nrender(frames=1, size=({px}, {px}), spp={samples}, view=front, denoise=true)"),
+                ),
+                (
+                    "right",
+                    format!("{diag_base}\nrender(frames=1, size=({px}, {px}), spp={samples}, view=right, denoise=true)"),
+                ),
+                (
+                    "top",
+                    format!("{diag_base}\nrender(frames=1, size=({px}, {px}), spp={samples}, view=top, denoise=true)"),
+                ),
+            ]
+        };
 
         let bob = self.resolve_bob_binary(prefer_gpu);
         let mut view_paths = Vec::with_capacity(4);
@@ -497,6 +573,8 @@ impl Cartridge3dStudio {
         let w = (size_wh.0.clamp(160, 1920) / 2) * 2;
         let h = (size_wh.1.clamp(160, 1920) / 2) * 2;
 
+        let normalized_script = normalize_bob_pipe_precedence(pipe_script);
+        let pipe_script = normalized_script.as_str();
         let bob = self.resolve_bob_binary(prefer_gpu);
         let used_gpu = prefer_gpu
             && bob
@@ -714,13 +792,15 @@ impl Cartridge3dStudio {
             .await
             .map_err(|e| format!("Failed creating filmstrip dir: {e}"))?;
         let t0 = Instant::now();
+        let normalized_script = normalize_bob_pipe_precedence(pipe_script);
+        let pipe_script = normalized_script.as_str();
         let mut meta = parse_choreography_metadata(pipe_script);
         if let Some(d_ovr) = duration_override_sec.filter(|d| *d > 0.05) {
             meta.duration_sec = d_ovr;
         }
         let samples = sample_count.clamp(4, 8);
-        let px = panel_px.clamp(180, 480);
-        let ray_spp = spp.clamp(4, 48);
+        let px = panel_px.clamp(180, 800);
+        let ray_spp = spp.clamp(4, 64);
 
         // Choose sample timestamps across [0 .. duration_sec]
         let timestamps: Vec<f64> = (0..samples)
@@ -833,6 +913,250 @@ fn inject_time_binding_for_single_frame(pipe_script: &str, t_sec: f64) -> String
         injected.push_str(&format!("\nt = {t_sec:.4}\n"));
     }
     injected
+}
+
+/// Parses `size=(W, H)` and `spp=N` from the last `render(...)` or `photo(...)` directive in `pipe_script`
+/// and chooses an adaptive HD resolution & sample budget (eliminating Bob's legacy `400px @ 8spp` `--preview` clamp!).
+pub fn resolve_adaptive_render_budget(
+    pipe_script: &str,
+    preview_fast: bool,
+    has_gpu: bool,
+) -> (u32, u32, u32) {
+    let mut parsed_wh: Option<(u32, u32)> = None;
+    let mut parsed_spp: Option<u32> = None;
+
+    for line in pipe_script.lines() {
+        let tr = line.trim_start();
+        if tr.starts_with('#') {
+            continue;
+        }
+        if let Some(idx) = tr.find("render(").or_else(|| tr.find("photo(")) {
+            let tail = &tr[idx..];
+            if let Some(s_idx) = tail.find("size=") {
+                let after_s = tail[s_idx + 5..].trim_start();
+                if let Some(open_p) = after_s.strip_prefix('(')
+                    && let Some(close_idx) = open_p.find(')')
+                {
+                    let nums: Vec<u32> = open_p[..close_idx]
+                        .split(',')
+                        .filter_map(|t| t.trim().parse::<u32>().ok())
+                        .collect();
+                    if nums.len() >= 2 && nums[0] >= 64 && nums[1] >= 64 {
+                        parsed_wh = Some((nums[0], nums[1]));
+                    }
+                }
+            }
+            if let Some(spp_val) = parse_named_uint_arg(tail, "spp") {
+                parsed_spp = Some(spp_val);
+            }
+        }
+    }
+
+    if preview_fast {
+        if has_gpu {
+            let (raw_w, raw_h) = parsed_wh.unwrap_or((1152, 864));
+            let long_edge = raw_w.max(raw_h).max(1) as f64;
+            let target_long = long_edge.clamp(960.0, 1280.0);
+            let scale = target_long / long_edge;
+            let w = (((raw_w as f64 * scale).round() as u32).clamp(480, 1440) / 2) * 2;
+            let h = (((raw_h as f64 * scale).round() as u32).clamp(360, 1440) / 2) * 2;
+            let spp = parsed_spp.unwrap_or(24).clamp(18, 28);
+            (w, h, spp)
+        } else {
+            let (raw_w, raw_h) = parsed_wh.unwrap_or((768, 576));
+            let long_edge = raw_w.max(raw_h).max(1) as f64;
+            let target_long = long_edge.clamp(640.0, 800.0);
+            let scale = target_long / long_edge;
+            let w = (((raw_w as f64 * scale).round() as u32).clamp(360, 960) / 2) * 2;
+            let h = (((raw_h as f64 * scale).round() as u32).clamp(280, 960) / 2) * 2;
+            let spp = parsed_spp.unwrap_or(14).clamp(10, 18);
+            (w, h, spp)
+        }
+    } else if has_gpu {
+        let (w, h) = parsed_wh.unwrap_or((1600, 1200));
+        let spp = parsed_spp.unwrap_or(48).clamp(24, 256);
+        (((w.clamp(640, 3840)) / 2) * 2, ((h.clamp(480, 2160)) / 2) * 2, spp)
+    } else {
+        let (w, h) = parsed_wh.unwrap_or((1024, 768));
+        let spp = parsed_spp.unwrap_or(24).clamp(12, 128);
+        (((w.clamp(480, 1920)) / 2) * 2, ((h.clamp(360, 1440)) / 2) * 2, spp)
+    }
+}
+
+/// Identifies backdrop/environment scenery parts (`skyline*`, `ground*`, `terrain*`, `trees*`, `workbench_top`, etc.)
+/// so multi-view cameras frame the actual engineered subject rather than a 600m city horizon!
+pub fn is_backdrop_or_environment_part(name: &str, material: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    let mat = material.to_ascii_lowercase();
+    const BACKDROP_TOKENS: &[&str] = &[
+        "skyline",
+        "midrise",
+        "highrise",
+        "cityscape",
+        "buildings",
+        "ground",
+        "terrain",
+        "backdrop",
+        "horizon",
+        "mountain",
+        "ocean",
+        "river",
+        "lake",
+        "cloud",
+        "forest",
+        "trees",
+        "tree_row",
+        "lawn",
+        "grass",
+        "city_bg",
+        "studio_floor",
+        "studio_bg",
+        "workbench_top",
+        "esd_mat",
+        "ballast",
+        "embankment",
+        "trackside",
+        "sleepers",
+        "rails",
+        "catenary",
+        "roadbed",
+        "viaduct",
+        "sidewalk",
+    ];
+    if BACKDROP_TOKENS.iter().any(|tok| low.contains(tok)) {
+        return true;
+    }
+    (low == "floor" || low == "table" || low == "road" || low == "plaza")
+        && (mat.contains("concrete") || mat.contains("asphalt") || mat.contains("wood") || mat.contains("walnut"))
+}
+
+/// Computes the tight 3D bounding box `[min_xyz, max_xyz]` of the primary subject, excluding distant
+/// backdrop/environment parts (`skyline*`, `ground*`, `trees*`, etc.) when core subject parts exist.
+pub fn compute_primary_subject_bounds(parts: &[BobPartReport]) -> ([f64; 3], [f64; 3], Vec<String>) {
+    if parts.is_empty() {
+        return ([-0.25, -0.25, 0.0], [0.25, 0.25, 0.35], Vec::new());
+    }
+
+    // Compute median XY major & minor spans so we also filter giant city blocks / terrain slabs
+    let mut spans: Vec<f64> = parts
+        .iter()
+        .map(|p| {
+            let dx = (p.bbox_max[0] - p.bbox_min[0]).abs();
+            let dy = (p.bbox_max[1] - p.bbox_min[1]).abs();
+            dx.max(dy).max(1e-4)
+        })
+        .collect();
+    spans.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let median_span = spans[spans.len() / 2];
+
+    let mut minor_spans: Vec<f64> = parts
+        .iter()
+        .map(|p| {
+            let dx = (p.bbox_max[0] - p.bbox_min[0]).abs();
+            let dy = (p.bbox_max[1] - p.bbox_min[1]).abs();
+            dx.min(dy).max(1e-4)
+        })
+        .collect();
+    minor_spans.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let median_minor = minor_spans[minor_spans.len() / 2];
+
+    let mut excluded = Vec::new();
+    let mut primary: Vec<&BobPartReport> = Vec::new();
+    for p in parts {
+        let dx = (p.bbox_max[0] - p.bbox_min[0]).abs();
+        let dy = (p.bbox_max[1] - p.bbox_min[1]).abs();
+        let xy_span = dx.max(dy);
+        let xy_minor = dx.min(dy);
+        let named_bg = is_backdrop_or_environment_part(&p.name, &p.material);
+        let giant_outlier = parts.len() >= 6
+            && ((xy_span > median_span * 18.0 && dy > median_span * 8.0)
+                || xy_minor > median_minor * 14.0);
+        if named_bg || giant_outlier {
+            excluded.push(p.name.clone());
+        } else {
+            primary.push(p);
+        }
+    }
+
+    let chosen: Vec<&BobPartReport> = if primary.is_empty() {
+        excluded.clear();
+        parts.iter().collect()
+    } else {
+        primary
+    };
+
+    let mut min_v = [f64::INFINITY; 3];
+    let mut max_v = [f64::NEG_INFINITY; 3];
+    for p in chosen {
+        for k in 0..3 {
+            min_v[k] = min_v[k].min(p.bbox_min[k]);
+            max_v[k] = max_v[k].max(p.bbox_max[k]);
+        }
+    }
+    (min_v, max_v, excluded)
+}
+
+/// Strips `camera(...)`, `photo(...)`, `render(...)`, `fog(...)`, `rain(...)`, `snow(...)`, and inline `fog=`
+/// arguments inside `world(...)` so diagnostic views render with crisp zero-haze visibility at any distance!
+pub fn strip_fog_and_camera_for_diagnostic_view(pipe_script: &str) -> String {
+    let mut out = Vec::new();
+    for line in pipe_script.lines() {
+        let tr = line.trim_start();
+        if tr.starts_with("camera(")
+            || tr.starts_with("photo(")
+            || tr.starts_with("render(")
+            || tr.starts_with("fog(")
+            || tr.starts_with("rain(")
+            || tr.starts_with("snow(")
+        {
+            continue;
+        }
+        if tr.starts_with("world(") && tr.contains("fog") {
+            // Strip `fog=...` and `fog_height=...` from `world(...)`
+            if let Some(open_idx) = line.find("world(")
+                && let Some(close_idx) = line.rfind(')')
+                && close_idx > open_idx + 6
+            {
+                let prefix = &line[..open_idx + 6];
+                let args = &line[open_idx + 6..close_idx];
+                let mut kept = Vec::new();
+                let mut paren_depth = 0i32;
+                let mut cur = String::new();
+                for ch in args.chars() {
+                    match ch {
+                        '(' | '[' => {
+                            paren_depth += 1;
+                            cur.push(ch);
+                        }
+                        ')' | ']' => {
+                            paren_depth -= 1;
+                            cur.push(ch);
+                        }
+                        ',' if paren_depth == 0 => {
+                            let tok = cur.trim();
+                            if !tok.starts_with("fog=") && !tok.starts_with("fog_height=") && !tok.starts_with("fog_color=") {
+                                kept.push(tok.to_string());
+                            }
+                            cur.clear();
+                        }
+                        _ => cur.push(ch),
+                    }
+                }
+                let tok = cur.trim();
+                if !tok.is_empty()
+                    && !tok.starts_with("fog=")
+                    && !tok.starts_with("fog_height=")
+                    && !tok.starts_with("fog_color=")
+                {
+                    kept.push(tok.to_string());
+                }
+                out.push(format!("{prefix}{})", kept.join(", ")));
+                continue;
+            }
+        }
+        out.push(line.to_string());
+    }
+    out.join("\n")
 }
 
 /// Extracts `frames`, `fps`, `duration_sec`, explicit `keys(...)` timestamps, and `clips(...)` names from a Bob `.pipe` script.
@@ -1074,12 +1398,21 @@ impl DomainCartridge for Cartridge3dStudio {
             .await
             .map_err(|e| format!("Failed creating output_dir: {e}"))?;
 
+        let normalized_script = normalize_bob_pipe_precedence(pipe_script);
+        let pipe_script = normalized_script.as_str();
+
         let glb_path = output_dir.join(format!("space_{space_id}_live.glb"));
         let preview_path = output_dir.join(format!("space_{space_id}_preview.png"));
 
         let t0 = Instant::now();
-        // Use bob-gpu for preview rendering when available so 400px path-traced previews complete in ~60ms on RTX GPUs!
+        // Use bob-gpu for preview rendering when available, rendering crisp adaptive HD (1024x768 / 1280x720 @ 20..24 spp)
+        // instead of Bob's legacy `400px @ 8spp` `--preview` thumbnail!
         let bob = self.resolve_bob_binary(generate_preview);
+        let has_gpu_bin = generate_preview
+            && bob
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.contains("gpu"));
         let mut cmd = Command::new(&bob);
         cmd.arg("eval")
             .arg("--json")
@@ -1088,10 +1421,14 @@ impl DomainCartridge for Cartridge3dStudio {
             .arg("--out")
             .arg(&glb_path);
         if generate_preview {
-            // Render frame 0 preview quickly without evaluating 72 frames when previewing an animated script!
+            let (pw, ph, pspp) = resolve_adaptive_render_budget(pipe_script, true, has_gpu_bin);
+            // Render frame 0 preview at adaptive HD without evaluating 72 frames when previewing an animated script!
             cmd.arg("--frames")
                 .arg("1")
-                .arg("--preview")
+                .arg("--size")
+                .arg(format!("{pw}x{ph}"))
+                .arg("--spp")
+                .arg(pspp.to_string())
                 .arg("--render")
                 .arg(&preview_path);
         }
@@ -1149,11 +1486,12 @@ impl DomainCartridge for Cartridge3dStudio {
             .unwrap_or(out.status.success());
 
         if !is_ok {
-            let err_msg = parsed_json
+            let raw_err = parsed_json
                 .get("error")
                 .and_then(|v| v.as_str())
                 .unwrap_or_else(|| stderr_str.trim())
                 .to_string();
+            let err_msg = format_bob_error_with_context(pipe_script, &raw_err);
             let potential = StatePotentialComponents {
                 type_or_syntax_errors: 1,
                 ..Default::default()
@@ -1404,6 +1742,522 @@ impl DomainCartridge for Cartridge3dStudio {
     }
 }
 
+/// Formats a `bob` syntax or evaluation error with exact offending source line(s), a column caret `^`,
+/// and targeted Bob-Pipe grammar hints so LLMs repair syntax defects in a single shot.
+pub fn format_bob_error_with_context(pipe_script: &str, raw_err: &str) -> String {
+    let trimmed = raw_err.trim();
+    if trimmed.is_empty() {
+        return "bob evaluation failed with empty diagnostic".to_string();
+    }
+
+    // Parse `line <L> col <C>:` or `line <L>:` if present
+    let mut line_no: Option<usize> = None;
+    let mut col_no: Option<usize> = None;
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    for i in 0..tokens.len() {
+        if tokens[i] == "line"
+            && let Some(next) = tokens.get(i + 1)
+        {
+            let digits: String = next.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(n) = digits.parse::<usize>() {
+                line_no = Some(n);
+            }
+        }
+        if tokens[i] == "col"
+            && let Some(next) = tokens.get(i + 1)
+        {
+            let digits: String = next.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(n) = digits.parse::<usize>() {
+                col_no = Some(n);
+            }
+        }
+    }
+
+    let mut out = trimmed.to_string();
+    if let Some(ln) = line_no.filter(|&n| n >= 1) {
+        let all_lines: Vec<&str> = pipe_script.lines().collect();
+        if ln <= all_lines.len() {
+            out.push_str("\nContext:");
+            if ln >= 2 {
+                out.push_str(&format!("\n  {:>4} | {}", ln - 1, all_lines[ln - 2]));
+            }
+            let target_line = all_lines[ln - 1];
+            out.push_str(&format!("\n> {:>4} | {}", ln, target_line));
+            if let Some(c) = col_no.filter(|&c| c >= 1) {
+                let pad = c.saturating_sub(1).min(target_line.chars().count() + 1);
+                out.push_str(&format!("\n         {}^", " ".repeat(pad)));
+            }
+            if ln < all_lines.len() {
+                out.push_str(&format!("\n  {:>4} | {}", ln + 1, all_lines[ln]));
+            }
+        }
+    }
+
+    let low = trimmed.to_ascii_lowercase();
+    if low.contains("found '+'") || low.contains("found '-'") {
+        out.push_str(
+            "\nHint: In Bob-Pipe, `+` and `-` bind tighter than `|`. Wrap piped shapes in parentheses before `+` or `-`: e.g. `((a | bevel(...)) + (b | move(...)))`.",
+        );
+    } else if low.contains("unknown") || low.contains("unexpected") {
+        out.push_str(
+            "\nHint: Check function/parameter names against `bob.spec(\"core\")` / `bob.spec(\"materials\")` (Z is UP, units in metres, intermediate helpers prefixed with `_`).",
+        );
+    }
+    out
+}
+
+/// Losslessly normalizes Bob-Pipe operator precedence where LLMs write `A | mod(...) + B` or
+/// `A | mod(...) - B` expecting `|` to bind tighter than boolean `+` / `-`.
+/// Preserves exact line numbers and comments while wrapping piped operands in `(A | mod(...))`.
+pub fn normalize_bob_pipe_precedence(src: &str) -> String {
+    if !src.contains('|') || (!src.contains('+') && !src.contains('-')) {
+        return src.to_string();
+    }
+
+    // 1. Mask `# ...` comments (excluding `\n`) into `\x01<idx>\x02` placeholders so comments
+    //    cannot swallow inserted closing parentheses `)` on multi-line expressions.
+    let mut comments: Vec<String> = Vec::new();
+    let mut masked = String::with_capacity(src.len());
+    let chars: Vec<char> = src.chars().collect();
+    let mut i = 0usize;
+    let mut in_str: Option<char> = None;
+    while i < chars.len() {
+        let ch = chars[i];
+        if let Some(q) = in_str {
+            masked.push(ch);
+            if ch == '\\' && i + 1 < chars.len() {
+                masked.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            if ch == q {
+                in_str = None;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            in_str = Some(ch);
+            masked.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '#' {
+            let start = i;
+            while i < chars.len() && chars[i] != '\n' && chars[i] != '\r' {
+                i += 1;
+            }
+            let c_str: String = chars[start..i].iter().collect();
+            let cid = comments.len();
+            comments.push(c_str);
+            masked.push('\x01');
+            masked.push_str(&cid.to_string());
+            masked.push('\x02');
+            continue;
+        }
+        masked.push(ch);
+        i += 1;
+    }
+
+    let rewritten = rewrite_bob_block(&masked, true);
+
+    // 2. Restore original comments verbatim
+    if comments.is_empty() {
+        return rewritten;
+    }
+    let mut restored = String::with_capacity(rewritten.len() + 64);
+    let rchars: Vec<char> = rewritten.chars().collect();
+    let mut k = 0usize;
+    while k < rchars.len() {
+        if rchars[k] == '\x01' {
+            let mut end = k + 1;
+            while end < rchars.len() && rchars[end] != '\x02' {
+                end += 1;
+            }
+            if end < rchars.len() {
+                let idx_s: String = rchars[k + 1..end].iter().collect();
+                if let Ok(cid) = idx_s.parse::<usize>()
+                    && let Some(orig_c) = comments.get(cid)
+                {
+                    restored.push_str(orig_c);
+                    k = end + 1;
+                    continue;
+                }
+            }
+        }
+        restored.push(rchars[k]);
+        k += 1;
+    }
+    restored
+}
+
+fn rewrite_bob_block(code: &str, is_root_level: bool) -> String {
+    // First recursively normalize balanced `(...)` and `[...]`
+    let chars: Vec<char> = code.chars().collect();
+    let mut flat = String::with_capacity(code.len());
+    let mut i = 0usize;
+    let mut in_str: Option<char> = None;
+    while i < chars.len() {
+        let ch = chars[i];
+        if let Some(q) = in_str {
+            flat.push(ch);
+            if ch == '\\' && i + 1 < chars.len() {
+                flat.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            if ch == q {
+                in_str = None;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            in_str = Some(ch);
+            flat.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '(' || ch == '[' {
+            let close_ch = if ch == '(' { ')' } else { ']' };
+            let mut depth = 1usize;
+            let mut j = i + 1;
+            let mut sub_str: Option<char> = None;
+            while j < chars.len() && depth > 0 {
+                let c2 = chars[j];
+                if let Some(sq) = sub_str {
+                    if c2 == '\\' && j + 1 < chars.len() {
+                        j += 2;
+                        continue;
+                    }
+                    if c2 == sq {
+                        sub_str = None;
+                    }
+                } else if c2 == '"' || c2 == '\'' {
+                    sub_str = Some(c2);
+                } else if c2 == ch {
+                    depth += 1;
+                } else if c2 == close_ch {
+                    depth -= 1;
+                }
+                j += 1;
+            }
+            if depth == 0 {
+                let inner: String = chars[i + 1..j - 1].iter().collect();
+                let norm_inner = rewrite_bob_block(&inner, false);
+                flat.push(ch);
+                flat.push_str(&norm_inner);
+                flat.push(close_ch);
+                i = j;
+                continue;
+            }
+        }
+        flat.push(ch);
+        i += 1;
+    }
+
+    if is_root_level {
+        // At root level, split into logical statements across `\n` unless the next line starts with `|` or `+`
+        let mut stmts: Vec<String> = Vec::new();
+        for raw_line in flat.split('\n') {
+            let first_tok = first_meaningful_char(raw_line);
+            if let Some(last) = stmts.last_mut()
+                && matches!(first_tok, Some('|') | Some('+'))
+            {
+                last.push('\n');
+                last.push_str(raw_line);
+            } else {
+                stmts.push(raw_line.to_string());
+            }
+        }
+        return stmts
+            .into_iter()
+            .map(|st| rewrite_semicolon_stmts(&st))
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+
+    rewrite_semicolon_stmts(&flat)
+}
+
+fn first_meaningful_char(s: &str) -> Option<char> {
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if ch == '\x01' {
+            while i < chars.len() && chars[i] != '\x02' {
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        return Some(ch);
+    }
+    None
+}
+
+fn rewrite_semicolon_stmts(s: &str) -> String {
+    let parts = split_depth_zero(s, ';');
+    if parts.len() > 1 {
+        return parts
+            .into_iter()
+            .map(|p| rewrite_comma_or_assign(&p))
+            .collect::<Vec<_>>()
+            .join(";");
+    }
+    rewrite_comma_or_assign(s)
+}
+
+fn rewrite_comma_or_assign(s: &str) -> String {
+    let comma_parts = split_depth_zero(s, ',');
+    if comma_parts.len() > 1 {
+        return comma_parts
+            .into_iter()
+            .map(|p| rewrite_single_binding_or_expr(&p))
+            .collect::<Vec<_>>()
+            .join(",");
+    }
+    rewrite_single_binding_or_expr(s)
+}
+
+fn rewrite_single_binding_or_expr(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut depth = 0usize;
+    let mut in_str: Option<char> = None;
+    let mut eq_idx: Option<usize> = None;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if let Some(q) = in_str {
+            if ch == '\\' && i + 1 < chars.len() {
+                i += 2;
+                continue;
+            }
+            if ch == q {
+                in_str = None;
+            }
+            i += 1;
+            continue;
+        }
+        match ch {
+            '"' | '\'' => in_str = Some(ch),
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            '=' if depth == 0 => {
+                let prev = if i > 0 { chars[i - 1] } else { '\0' };
+                let next = if i + 1 < chars.len() { chars[i + 1] } else { '\0' };
+                if !matches!(prev, '=' | '!' | '<' | '>') && next != '=' {
+                    eq_idx = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    if let Some(idx) = eq_idx {
+        let lhs: String = chars[..=idx].iter().collect();
+        let rhs: String = chars[idx + 1..].iter().collect();
+        format!("{lhs}{}", wrap_piped_add_sub_operands(&rhs))
+    } else {
+        wrap_piped_add_sub_operands(s)
+    }
+}
+
+fn split_depth_zero(s: &str, sep: char) -> Vec<String> {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut in_str: Option<char> = None;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if let Some(q) = in_str {
+            if ch == '\\' && i + 1 < chars.len() {
+                i += 2;
+                continue;
+            }
+            if ch == q {
+                in_str = None;
+            }
+            i += 1;
+            continue;
+        }
+        match ch {
+            '"' | '\'' => in_str = Some(ch),
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            c if c == sep && depth == 0 => {
+                out.push(chars[start..i].iter().collect());
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out.push(chars[start..].iter().collect());
+    out
+}
+
+fn is_unary_operator_context(prev_non_ws: char) -> bool {
+    matches!(
+        prev_non_ws,
+        '\0' | '(' | '[' | '{' | ',' | '=' | '+' | '-' | '*' | '/' | '|' | ':'
+    )
+}
+
+fn wrap_piped_add_sub_operands(expr: &str) -> String {
+    let chars: Vec<char> = expr.chars().collect();
+    let mut segments: Vec<(String, Option<char>)> = Vec::new();
+    let mut depth = 0usize;
+    let mut in_str: Option<char> = None;
+    let mut prev_non_ws = '\0';
+    let mut seg_start = 0usize;
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if let Some(q) = in_str {
+            if ch == '\\' && i + 1 < chars.len() {
+                i += 2;
+                continue;
+            }
+            if ch == q {
+                in_str = None;
+                prev_non_ws = '"';
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '\x01' {
+            while i < chars.len() && chars[i] != '\x02' {
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                in_str = Some(ch);
+                i += 1;
+                continue;
+            }
+            '(' | '[' | '{' => {
+                depth += 1;
+                prev_non_ws = ch;
+                i += 1;
+                continue;
+            }
+            ')' | ']' | '}' => {
+                depth = depth.saturating_sub(1);
+                prev_non_ws = ch;
+                i += 1;
+                continue;
+            }
+            '+' | '-' if depth == 0 => {
+                let is_sci = i >= 2
+                    && matches!(chars[i - 1], 'e' | 'E')
+                    && (chars[i - 2].is_ascii_digit() || chars[i - 2] == '.');
+                if !is_sci && !is_unary_operator_context(prev_non_ws) {
+                    let seg_s: String = chars[seg_start..i].iter().collect();
+                    segments.push((seg_s, Some(ch)));
+                    seg_start = i + 1;
+                    prev_non_ws = ch;
+                    i += 1;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        if !ch.is_whitespace() {
+            prev_non_ws = ch;
+        }
+        i += 1;
+    }
+
+    if segments.is_empty() {
+        return expr.to_string();
+    }
+    segments.push((chars[seg_start..].iter().collect(), None));
+
+    let any_piped = segments
+        .iter()
+        .any(|(seg, _)| split_depth_zero(seg, '|').len() > 1);
+    if !any_piped {
+        return expr.to_string();
+    }
+
+    let mut rebuilt = String::with_capacity(expr.len() + segments.len() * 2);
+    for (seg, op) in segments {
+        if split_depth_zero(&seg, '|').len() > 1 {
+            let (lead, core, trail) = split_trivia_around_expr(&seg);
+            rebuilt.push_str(&lead);
+            rebuilt.push('(');
+            rebuilt.push_str(&core);
+            rebuilt.push(')');
+            rebuilt.push_str(&trail);
+        } else {
+            rebuilt.push_str(&seg);
+        }
+        if let Some(c) = op {
+            rebuilt.push(c);
+        }
+    }
+    rebuilt
+}
+
+/// Splits leading and trailing whitespace / comment placeholders (`\x01...\x02`) from an operand
+/// so inserted parentheses `(...)` tightly wrap the expression without being swallowed by comments.
+fn split_trivia_around_expr(seg: &str) -> (String, String, String) {
+    let chars: Vec<char> = seg.chars().collect();
+    let n = chars.len();
+    let mut start = 0usize;
+    while start < n {
+        if chars[start].is_whitespace() {
+            start += 1;
+        } else if chars[start] == '\x01' {
+            while start < n && chars[start] != '\x02' {
+                start += 1;
+            }
+            if start < n {
+                start += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    let mut end = n;
+    while end > start {
+        if chars[end - 1].is_whitespace() {
+            end -= 1;
+        } else if chars[end - 1] == '\x02' {
+            let mut k = end - 1;
+            while k > start && chars[k] != '\x01' {
+                k -= 1;
+            }
+            if chars[k] == '\x01' {
+                end = k;
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    (
+        chars[..start].iter().collect(),
+        chars[start..end].iter().collect(),
+        chars[end..].iter().collect(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1454,5 +2308,36 @@ world(physical=2, sun=(-0.5, -1.0, 0.4))
         assert!(gate.passed);
         assert!(gate.math_proof_verified);
         assert!(gate.quality_score >= 0.9);
+    }
+
+    #[tokio::test]
+    async fn bob_pipe_precedence_normalizer_repairs_piped_boolean_unions_and_multiline_comments() {
+        let vendor_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("..")
+            .join("vendor")
+            .join("bob");
+        let cartridge = Cartridge3dStudio::new(&vendor_dir);
+        let out_dir = std::env::temp_dir().join("omnirattle_bob_precedence_test");
+
+        let unparenthesized_script = r##"
+render(frames=1, size=(320, 320), spp=8)
+gear_assy = (gear(teeth=18, module=0.0022, h=0.008, pressure_angle=20, bore=0.006) | move(0, 0, 0.010) + cyl(0.014, 0.006, z0=0.005))
+  | mat("brass", color="#d4af37", metallic=1.0, roughness=0.24)
+collar = (
+  cyl(0.016, 0.020, z0=0.0) | bevel(top_rim, 0.002, segs=2) # top chamfer
+  + box(0.016, 0.014, 0.018, at=(-0.014, 0, 0.009)) | bevel(vertical, 0.002, segs=2)
+) | mat("aluminum", roughness=0.25)
+"##;
+
+        let diff = cartridge
+            .evaluate_and_score_potential(102, unparenthesized_script, false, &out_dir)
+            .await
+            .expect("auto-normalized bob eval succeeds");
+        assert!(diff.ok, "Expected ok=true, got: {}", diff.compact_observation);
+        assert_eq!(diff.potential.leaky_or_unrouted_count, 0);
+        assert!(diff.compact_observation.contains("[gear_assy]"));
+        assert!(diff.compact_observation.contains("[collar]"));
     }
 }

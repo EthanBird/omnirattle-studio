@@ -29,6 +29,71 @@ pub fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn format_char_count_zh(chars: usize) -> String {
+    if chars >= 1000 {
+        format!("{:.1}k 字", (chars as f64) / 1000.0)
+    } else {
+        format!("{chars} 字")
+    }
+}
+
+/// Extracts the latest Markdown bold section heading (`**Heading**`) or clean non-empty summary
+/// line from a streaming reasoning trace (such as Gemini Carbon / Claude / DeepSeek thoughts)
+/// so the live UI focus bar displays real-time reasoning intent instead of a static spinner!
+fn extract_latest_thought_heading(thought: &str) -> Option<String> {
+    // 1. Prefer latest closed `**Heading**` near the tail of the thought stream
+    let tail_start = thought
+        .char_indices()
+        .rev()
+        .nth(1400)
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let tail = &thought[tail_start..];
+    let mut cursor = tail;
+    let mut latest_bold: Option<String> = None;
+    while let Some(open_idx) = cursor.find("**") {
+        let after_open = &cursor[open_idx + 2..];
+        if let Some(close_idx) = after_open.find("**") {
+            let candidate = after_open[..close_idx].trim();
+            if !candidate.is_empty()
+                && !candidate.contains('\n')
+                && candidate.chars().count() >= 4
+                && candidate.chars().count() <= 72
+            {
+                latest_bold = Some(candidate.to_string());
+            }
+            cursor = &after_open[close_idx + 2..];
+        } else {
+            break;
+        }
+    }
+    if latest_bold.is_some() {
+        return latest_bold;
+    }
+
+    // 2. Fallback: latest complete non-code line (excluding the active incomplete trailing line)
+    let mut lines: Vec<&str> = tail.lines().collect();
+    if !tail.ends_with('\n') && !lines.is_empty() {
+        lines.pop();
+    }
+    for raw_line in lines.into_iter().rev().take(8) {
+        let cleaned = raw_line
+            .trim()
+            .trim_start_matches(['#', '-', '*', '>', ' '])
+            .trim();
+        let len = cleaned.chars().count();
+        if len >= 6
+            && len <= 68
+            && !cleaned.starts_with("```")
+            && !cleaned.starts_with('{')
+            && !cleaned.starts_with('|')
+        {
+            return Some(cleaned.to_string());
+        }
+    }
+    None
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunStatePhase {
@@ -334,7 +399,22 @@ pub struct ActiveRunHandle {
     pub last_completed_tool_label: Option<String>,
     pub last_completed_digest: Option<String>,
     pub tool_start_times: HashMap<String, u64>,
+    pub in_flight_long_ops: usize,
+    pub stall_reason: Option<String>,
     pub heartbeat_abort: Option<AbortHandle>,
+}
+
+/// RAII lease acquired while a subagent, parallel subagent batch, Colab Rattle proof, or GPU video
+/// render is actively running under a parent `run_id`, preventing false-positive watchdog reaping!
+pub struct InFlightLongOpLease {
+    bus: Arc<RuntimeEventBus>,
+    run_id: String,
+}
+
+impl Drop for InFlightLongOpLease {
+    fn drop(&mut self) {
+        self.bus.adjust_in_flight_ops(&self.run_id, -1);
+    }
 }
 
 pub struct RuntimeEventBus {
@@ -363,6 +443,8 @@ impl Default for RuntimeEventBus {
 
 const HEARTBEAT_INTERVAL_MS: u64 = 2_500;
 const STALL_REAP_TIMEOUT_MS: u64 = 360_000; // 6 minutes of zero LLM/tool/progress activity
+const LONG_OP_STALL_TIMEOUT_MS: u64 = 1_200_000; // 20 minutes of zero subagent/remote-compute heartbeat activity
+const HARD_DEAD_TASK_GRACE_MS: u64 = 90_000; // Extra grace window allowing parent task to flush WAL checkpoint before hard reap
 
 impl RuntimeEventBus {
     pub fn new() -> Self {
@@ -494,6 +576,8 @@ impl RuntimeEventBus {
                 last_completed_tool_label: None,
                 last_completed_digest: None,
                 tool_start_times: HashMap::new(),
+                in_flight_long_ops: 0,
+                stall_reason: None,
                 heartbeat_abort: None,
             },
         );
@@ -519,6 +603,67 @@ impl RuntimeEventBus {
         }
     }
 
+    pub fn acquire_long_op_lease(self: &Arc<Self>, run_id: &str) -> InFlightLongOpLease {
+        self.adjust_in_flight_ops(run_id, 1);
+        InFlightLongOpLease {
+            bus: Arc::clone(self),
+            run_id: run_id.to_string(),
+        }
+    }
+
+    pub fn adjust_in_flight_ops(&self, run_id: &str, delta: isize) {
+        if let Ok(mut map) = self.active_runs.lock()
+            && let Some(entry) = map.get_mut(run_id)
+        {
+            if delta >= 0 {
+                entry.in_flight_long_ops = entry.in_flight_long_ops.saturating_add(delta as usize);
+            } else {
+                entry.in_flight_long_ops =
+                    entry.in_flight_long_ops.saturating_sub((-delta) as usize);
+            }
+            entry.snapshot.last_activity_ms = now_unix_ms();
+        }
+    }
+
+    /// Propagates live subagent / background tool activity to `parent_run_id` so `idle_ms` stays
+    /// fresh and the UI live status bar shows what active subagents are currently doing!
+    pub fn touch_run_activity(&self, run_id: &str, detail: Option<&str>) {
+        if run_id.is_empty() {
+            return;
+        }
+        let mut guard = match self.active_runs.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let Some(entry) = guard.get_mut(run_id) else {
+            return;
+        };
+        let now = now_unix_ms();
+        entry.snapshot.last_activity_ms = now;
+        entry.snapshot.elapsed_ms = now.saturating_sub(entry.snapshot.started_at_ms);
+        if let Some(d) = detail.map(str::trim).filter(|s| !s.is_empty()) {
+            entry.snapshot.phase_detail = d.to_string();
+            if now.saturating_sub(entry.custom_focus_set_at_ms) > 4_000 {
+                entry.snapshot.focus_text = d.to_string();
+            }
+        }
+    }
+
+    pub fn stall_reason(&self, run_id: &str) -> Option<String> {
+        self.active_runs
+            .lock()
+            .ok()
+            .and_then(|g| g.get(run_id).and_then(|e| e.stall_reason.clone()))
+    }
+
+    pub fn is_cancelled(&self, run_id: &str) -> bool {
+        self.active_runs
+            .lock()
+            .ok()
+            .and_then(|g| g.get(run_id).map(|e| e.cancelled.load(Ordering::SeqCst)))
+            .unwrap_or(false)
+    }
+
     /// Spawns the `2.5s` periodic keep-alive `RunHeartbeat` emitter and stall watchdog for `run_id`.
     pub fn spawn_heartbeat_for_run(self: &Arc<Self>, run_id: &str) {
         let Ok(tokio_handle) = tokio::runtime::Handle::try_current() else {
@@ -534,7 +679,8 @@ impl RuntimeEventBus {
             loop {
                 ticker.tick().await;
                 let now = now_unix_ms();
-                let mut stalled_error: Option<(i64, String)> = None;
+                let mut soft_stall_phase_ev: Option<StudioSseEvent> = None;
+                let mut hard_reap_error: Option<(i64, String, String)> = None;
                 let hb_event = {
                     let mut guard = bus.active_runs.lock().unwrap();
                     let Some(entry) = guard.get_mut(&rid) else {
@@ -546,12 +692,40 @@ impl RuntimeEventBus {
                     entry.snapshot.elapsed_ms = elapsed;
                     entry.snapshot.heartbeat_seq += 1;
 
-                    if idle > STALL_REAP_TIMEOUT_MS {
-                        entry.cancelled.store(true, Ordering::SeqCst);
-                        stalled_error = Some((
-                            entry.snapshot.space_id,
-                            entry.snapshot.conversation_id.clone(),
-                        ));
+                    let stall_limit = if entry.in_flight_long_ops > 0 {
+                        LONG_OP_STALL_TIMEOUT_MS
+                    } else {
+                        STALL_REAP_TIMEOUT_MS
+                    };
+
+                    if idle > stall_limit {
+                        let secs = stall_limit / 1000;
+                        let msg = format!(
+                            "运行看门狗检测到连续 {secs} 秒无上游/工具响应，已触发 WAL 安全断点保护（可从断点继续执行）。"
+                        );
+                        if entry.stall_reason.is_none() {
+                            entry.stall_reason = Some(msg.clone());
+                            entry.cancelled.store(true, Ordering::SeqCst);
+                            entry.snapshot.phase = RunStatePhase::Failed;
+                            entry.snapshot.phase_label = "断点保护中".into();
+                            entry.snapshot.phase_detail = msg.clone();
+                            soft_stall_phase_ev = Some(StudioSseEvent::RunPhaseChanged {
+                                run_id: rid.clone(),
+                                space_id: entry.snapshot.space_id,
+                                conversation_id: entry.snapshot.conversation_id.clone(),
+                                phase: RunStatePhase::Failed,
+                                phase_label: entry.snapshot.phase_label.clone(),
+                                phase_detail: msg,
+                                step_index: entry.snapshot.step_index,
+                            });
+                        }
+                        if idle > stall_limit + HARD_DEAD_TASK_GRACE_MS {
+                            hard_reap_error = Some((
+                                entry.snapshot.space_id,
+                                entry.snapshot.conversation_id.clone(),
+                                entry.stall_reason.clone().unwrap_or_default(),
+                            ));
+                        }
                         None
                     } else {
                         Some(StudioSseEvent::RunHeartbeat {
@@ -570,12 +744,16 @@ impl RuntimeEventBus {
                     }
                 };
 
-                if let Some((sid, cid)) = stalled_error {
+                if let Some(pev) = soft_stall_phase_ev {
+                    bus.emit(pev);
+                }
+
+                if let Some((sid, cid, err_txt)) = hard_reap_error {
                     bus.emit(StudioSseEvent::RunError {
                         run_id: rid.clone(),
                         space_id: sid,
                         conversation_id: cid,
-                        error: "运行看门狗超时（超过 360 秒无响应），已自动安全回收会话状态。".into(),
+                        error: err_txt,
                     });
                     bus.unregister_run(&rid);
                     break;
@@ -669,13 +847,34 @@ impl RuntimeEventBus {
             }) = entry.snapshot.segments.last_mut()
             {
                 text.push_str(delta);
-                Some((segment_id.clone(), *step_index))
+                let char_cnt = text.chars().count();
+                let heading = extract_latest_thought_heading(text);
+                Some((segment_id.clone(), *step_index, char_cnt, heading))
             } else {
                 None
             };
 
             let (sid, sidx) = match appended_existing {
-                Some(pair) => pair,
+                Some((seg_id_existing, step_idx_existing, char_cnt, heading_opt)) => {
+                    let count_tag = format_char_count_zh(char_cnt);
+                    if let Some(h) = heading_opt {
+                        let live_line = format!("正在推演：{h} ({count_tag})");
+                        entry.snapshot.phase_detail = live_line.clone();
+                        if now.saturating_sub(entry.custom_focus_set_at_ms) > 3_200 {
+                            entry.snapshot.focus_text = live_line;
+                        }
+                    } else if char_cnt >= 60 {
+                        let live_line = format!(
+                            "第 {} 段深度思考中 ({count_tag})…",
+                            step_idx_existing + 1
+                        );
+                        entry.snapshot.phase_detail = live_line.clone();
+                        if now.saturating_sub(entry.custom_focus_set_at_ms) > 4_000 {
+                            entry.snapshot.focus_text = live_line;
+                        }
+                    }
+                    (seg_id_existing, step_idx_existing)
+                }
                 None => {
                     let idx = entry.next_think_idx;
                     entry.next_think_idx += 1;
@@ -685,13 +884,18 @@ impl RuntimeEventBus {
                         entry.has_new_thinking_since_last_tool = true;
                         entry.has_narrative_in_current_phase = false;
                     }
-                    entry.snapshot.phase_detail = if idx == 0 {
+                    let init_heading = extract_latest_thought_heading(delta);
+                    entry.snapshot.phase_detail = if let Some(ref h) = init_heading {
+                        format!("正在推演：{h}")
+                    } else if idx == 0 {
                         "思考规划中…".into()
                     } else {
                         format!("第 {} 段思考推理中…", idx + 1)
                     };
                     if now.saturating_sub(entry.custom_focus_set_at_ms) > 2_500 {
-                        entry.snapshot.focus_text = if let Some(ref last_dig) = entry.last_completed_digest {
+                        entry.snapshot.focus_text = if let Some(h) = init_heading {
+                            format!("正在推演：{h}")
+                        } else if let Some(ref last_dig) = entry.last_completed_digest {
                             format!("正在综合上一步结果（{last_dig}）推进下一阶段…")
                         } else if idx == 0 {
                             "正在理解需求并规划执行路径…".into()
@@ -1213,6 +1417,12 @@ pub fn short_tool_noun_zh(tool_name: &str) -> String {
         | "prover_compile_rattle_on_colab" => "Colab Rattle/AnTT 证明与编译".into(),
         "evaluate_workspace_script" => "几何流形编译与画布更新".into(),
         "execute_ptc_js" | "run_ptc_batch" => "PTC 参数化程序求解".into(),
+        "ws_list_files" | "subagent_ws_list_files" => "工作区文件目录扫描".into(),
+        "ws_read_file" | "subagent_ws_read_file" => "读取项目工作区文件".into(),
+        "ws_write_file" | "subagent_ws_write_file" => "写入项目工作区文件".into(),
+        "ws_edit_file" | "subagent_ws_edit_file" => "精确编辑工作区文件".into(),
+        "ws_analyze_file" | "subagent_ws_analyze_file" => "原生 3D/数据文件结构分析".into(),
+        "ws_run_code" | "subagent_ws_run_code" => "内嵌 TS/JS + math3d 代码计算".into(),
         "preview_animation_filmstrip" => "多帧动画分镜与碰撞校验".into(),
         "render_animation_video" => "本机 GPU 动画短片合成".into(),
         "load_skill" => "领域技能装载".into(),
@@ -1244,6 +1454,31 @@ pub fn friendly_tool_focus_zh(tool_name: &str, args: &Value) -> String {
         }
         "web_extract" => "正在使用 WebXtract 提取目标网页结构化正文".into(),
         "download_file" | "subagent_download_file" => "正在下载外部资源文件至项目工作区".into(),
+        "ws_list_files" | "subagent_ws_list_files" => "正在扫描项目工作区文件目录树".into(),
+        "ws_read_file" | "subagent_ws_read_file" => {
+            let p = args.get("path").and_then(Value::as_str).unwrap_or("文件");
+            format!("正在读取工作区文件 `{p}`")
+        }
+        "ws_write_file" | "subagent_ws_write_file" => {
+            let p = args.get("path").and_then(Value::as_str).unwrap_or("文件");
+            format!("正在写入模块化工程文件 `{p}`")
+        }
+        "ws_edit_file" | "subagent_ws_edit_file" => {
+            let p = args.get("path").and_then(Value::as_str).unwrap_or("文件");
+            format!("正在局部编辑工作区文件 `{p}`")
+        }
+        "ws_analyze_file" | "subagent_ws_analyze_file" => {
+            let p = args.get("path").and_then(Value::as_str).unwrap_or("产物");
+            format!("正在原生解析 `{p}` 的几何包围盒与数据特征")
+        }
+        "ws_run_code" | "subagent_ws_run_code" => {
+            let f = args
+                .get("entry_file")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("内联 TypeScript/math3d 计算");
+            format!("正在进程内沙箱运行 `{f}` 精确求解")
+        }
         "inspect_media" | "subagent_inspect_media" => {
             let src = args.get("source").and_then(Value::as_str).unwrap_or("preview");
             format!("正在多模态检视媒体资产 ({src})")
@@ -1587,5 +1822,42 @@ mod tests {
         assert!(matches!(&sealed[2], TurnTimelineSegment::Narrative { source, .. } if source == "agent"));
         assert!(matches!(&sealed[3], TurnTimelineSegment::Tool { digest: Some(d), .. } if d.contains("WT=ok") && d.contains("3 部件")));
         assert!(matches!(&sealed[4], TurnTimelineSegment::Narrative { source, text, .. } if source == "commentary" && text.contains("检视预览图")));
+    }
+
+    #[tokio::test]
+    async fn long_op_lease_and_subagent_touch_keep_parent_run_alive() {
+        let bus = Arc::new(RuntimeEventBus::new());
+        let (_cancelled, _notes, _guard) = bus.register_run_with_lifecycle(
+            "run_sub_parent",
+            22,
+            "conv_arm",
+            "gemini-4-carbon-high",
+            "Swarm",
+            RunStatePhase::ExecutingTools,
+        );
+
+        {
+            let lease_a = bus.acquire_long_op_lease("run_sub_parent");
+            let lease_b = bus.acquire_long_op_lease("run_sub_parent");
+            {
+                let g = bus.active_runs.lock().unwrap();
+                assert_eq!(g["run_sub_parent"].in_flight_long_ops, 2);
+            }
+            bus.touch_run_activity(
+                "run_sub_parent",
+                Some("子智能体「构建5轴焊接机械臂」第 3 步：执行 `subagent_run_js_ptc`…"),
+            );
+            let snap = bus.active_run_for_conversation("conv_arm").unwrap();
+            assert!(snap.phase_detail.contains("构建5轴焊接机械臂"));
+            drop(lease_a);
+            {
+                let g = bus.active_runs.lock().unwrap();
+                assert_eq!(g["run_sub_parent"].in_flight_long_ops, 1);
+            }
+            drop(lease_b);
+        }
+
+        let g = bus.active_runs.lock().unwrap();
+        assert_eq!(g["run_sub_parent"].in_flight_long_ops, 0);
     }
 }

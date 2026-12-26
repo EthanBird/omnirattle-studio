@@ -401,12 +401,21 @@ export default function App() {
     let es: EventSource | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let closedByCleanup = false;
+    let hadDisconnect = false;
 
     const connectSse = () => {
       if (closedByCleanup) return;
       es = openAgentEventStream();
-      es.onopen = () => setApiConnected(true);
+      es.onopen = () => {
+        setApiConnected(true);
+        if (hadDisconnect) {
+          hadDisconnect = false;
+          // Backend recovered after network drop, restart, or power-outage reboot — reconcile full WAL state!
+          void loadBootstrap(activeSpaceIdRef.current, activeConvIdRef.current);
+        }
+      };
       es.onerror = () => {
+        hadDisconnect = true;
         setApiConnected(false);
         try {
           es?.close();
@@ -837,8 +846,15 @@ export default function App() {
 
     connectSse();
 
+    const handleOnlineOrWake = () => {
+      if (document.visibilityState === "hidden") return;
+      void loadBootstrap(activeSpaceIdRef.current, activeConvIdRef.current);
+    };
+    window.addEventListener("online", handleOnlineOrWake);
+
     return () => {
       closedByCleanup = true;
+      window.removeEventListener("online", handleOnlineOrWake);
       if (reconnectTimer) clearTimeout(reconnectTimer);
       es?.close();
     };
@@ -1030,6 +1046,81 @@ export default function App() {
         return copy;
       });
       pushToast("error", `请求发送失败: ${err?.message || err}`);
+    }
+  };
+
+  const handleResumeCheckpointRun = async (
+    assistantMessageId: number,
+    recoverableRunId?: string
+  ) => {
+    if (!space) return;
+    const targetSpaceId = space.space_id;
+    const targetConvId = activeConvIdRef.current || activeConversationId;
+    const now = Date.now();
+    const optimisticRunId = `resume_pending_${now}`;
+
+    setActiveRunsByConv((prev) => ({
+      ...prev,
+      [targetConvId]: {
+        run_id: optimisticRunId,
+        space_id: targetSpaceId,
+        conversation_id: targetConvId,
+        phase: "planning",
+        phase_label: "断点续跑",
+        phase_detail: "正在从本地 WAL 检查点恢复已完成子智能体与工具成果…",
+        focus_text: "⚡ 正在加载 WAL 检查点成果并从中断步骤继续执行…",
+        plan_steps: [],
+        step_index: 0,
+        model_used: policy?.matrix?.director_coordinator?.model_id || "",
+        regime_used: "CheckpointResume",
+        started_at_ms: now,
+        last_activity_ms: now,
+        last_heartbeat_ms: now,
+        elapsed_ms: 0,
+        heartbeat_seq: 0,
+        segments: [],
+        live_text: "",
+      },
+    }));
+
+    try {
+      const data = await apiPost("/api/agent/runs/resume", {
+        space_id: targetSpaceId,
+        conversation_id: targetConvId,
+        run_id: recoverableRunId,
+        message_id: assistantMessageId,
+        async_mode: true,
+      });
+      if (!data?.ok) {
+        setActiveRunsByConv((prev) => {
+          const copy = { ...prev };
+          delete copy[targetConvId];
+          return copy;
+        });
+        pushToast("error", data?.error || "无法从断点恢复运行");
+        return;
+      }
+      if (data.run_id) {
+        setActiveRunsByConv((prev) => {
+          const cur = prev[targetConvId];
+          if (!cur) return prev;
+          return {
+            ...prev,
+            [targetConvId]: {
+              ...cur,
+              run_id: data.run_id,
+            },
+          };
+        });
+      }
+      pushToast("info", "已从本地 WAL 检查点恢复进度并继续执行");
+    } catch (err: any) {
+      setActiveRunsByConv((prev) => {
+        const copy = { ...prev };
+        delete copy[targetConvId];
+        return copy;
+      });
+      pushToast("error", `断点续跑请求失败: ${err?.message || err}`);
     }
   };
 
@@ -1321,6 +1412,7 @@ export default function App() {
               });
               await handleSendPrompt(precedingPrompt, false);
             }}
+            onResumeCheckpoint={handleResumeCheckpointRun}
             onStopRun={async (runId) => {
               await apiPost("/api/agent/steer", { run_id: runId, cancel: true, action: "stop" });
               pushToast("info", "已发送停止生成指令");
@@ -1563,7 +1655,16 @@ export default function App() {
                 pushToast("success", `已导出 .${format.toUpperCase()} 文件`);
               }
             }}
-            onRefreshSpace={() => void loadBootstrap(space.space_id, activeConversationId)}
+            onRefreshSpace={(nextSpace) => {
+              if (nextSpace) {
+                spaceCacheRef.current[nextSpace.space_id] = nextSpace;
+                setSpace(nextSpace);
+                setScriptDraft(nextSpace.primary_script || "");
+                syncTotalFramesFromScript(nextSpace.primary_script);
+              } else {
+                void loadBootstrap(space.space_id, activeConversationId);
+              }
+            }}
           />
         )}
       </div>

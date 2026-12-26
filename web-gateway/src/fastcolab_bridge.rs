@@ -360,7 +360,7 @@ pub fn read_local_sessions_snapshot() -> Vec<FastColabSessionView> {
 
 pub async fn inspect_fastcolab_status(workspace_root: &Path) -> FastColabStatusReport {
     let fc_bin = resolve_fastcolab_binary(workspace_root);
-    let fc_version = Some("native-rust-fastcolab 0.5.0 (in-process)".to_string());
+    let fc_version = Some("native-rust-fastcolab 0.6.0 (in-process)".to_string());
 
     let oauth_client_configured = load_colab_oauth_client_credentials().is_ok();
     let primary_tok = primary_colab_token_path();

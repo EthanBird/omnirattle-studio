@@ -1,40 +1,47 @@
 # OmniRattle Studio
 
 <p align="center">
-  <strong>Verifiable 3D Modeling, Rigging, Path-Tracing & Multi-Domain Autonomous AI Agent Platform</strong><br/>
-  Built with <strong>Laravel Rust 0.5</strong> (<code>laravel::ai</code>) · <strong>Rattle / Bob</strong> Watertight Kernel · <strong>FastColab</strong> Multi-GPU Render Fabric · Decoupled <strong>React + Three.js</strong> PBR Studio
+  <strong>Verifiable 3D Modeling, Rigging, Path-Tracing, 3D Printing & Multi-Domain Autonomous AI Agent Platform</strong><br/>
+  Built with <strong>Laravel Rust 0.5</strong> (<code>laravel::ai</code>) · <strong>Rattle / Bob-GPU</strong> Watertight Kernel · <strong>In-Process TypeScript + math3d</strong> Sandbox · <strong>Bambu P2S</strong> LAN Fabrication · <strong>Pure-Rust Colab</strong> Multi-GPU Fabric · Decoupled <strong>React 19 + Three.js</strong> PBR Studio
 </p>
 
 <p align="center">
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache-2.0"/></a>
+  <img src="https://img.shields.io/badge/Release-v0.6.0-2563eb" alt="Release v0.6.0"/>
   <img src="https://img.shields.io/badge/Backend-Rust_2024_%2B_Laravel_Rust_0.5-orange" alt="Rust + Laravel Rust 0.5"/>
-  <img src="https://img.shields.io/badge/Frontend-React_19_%2B_Three.js_AgX_PBR-10b981" alt="React + Three.js"/>
-  <img src="https://img.shields.io/badge/3D_Kernel-Rattle_AnTT_%2B_Bob_WT%3Dok-8b5cf6" alt="Rattle + Bob"/>
-  <img src="https://img.shields.io/badge/Cloud_GPU-FastColab_(L4%2FG4%2FA100%2FH100)-f59e0b" alt="FastColab"/>
+  <img src="https://img.shields.io/badge/Frontend-React_19_%2B_Three.js_AgX_%2B_GTAO-10b981" alt="React + Three.js"/>
+  <img src="https://img.shields.io/badge/3D_Kernel-Rattle_AnTT_%2B_Bob--GPU_WT%3Dok-8b5cf6" alt="Rattle + Bob-GPU"/>
+  <img src="https://img.shields.io/badge/Fabrication-3MF_%2B_Bambu_P2S_LAN_(MQTT%2FFTPS)-14b8a6" alt="Bambu P2S LAN"/>
 </p>
 
 ---
 
 ## Showcase — 100% Agent-Synthesized & Formally Verified (`WT=ok`)
 
-| Longquan Celadon Teacup, Brushed Gold Saucer & Walnut Plinth | Bauhaus Walnut & Spun-Brass Desk Lamp (Built Autonomously by `deepseek-v4.1-flash` Subagents) |
+| Longquan Celadon Teacup, Brushed Gold Saucer & Walnut Plinth | Bauhaus Walnut & Spun-Brass Desk Lamp (Autonomous Subagents) |
 | :---: | :---: |
 | <img src="./docs/assets/celadon_teacup_raytraced.png" width="410" alt="Celadon Teacup Ray-Traced Preview"/> | <img src="./docs/assets/bauhaus_lamp_4view_deepseek.png" width="410" alt="Bauhaus Lamp 4-View Contact Sheet"/> |
 | `WT=ok` · Genus-1 hollow manifold · 3 parts · 3,844 tris | `WT=ok` · 2×2 Four-View Verifier Contact Sheet · 5 parts · 4,750 tris |
+
+| 8-Car Shenzhen Metro Line 11 EMU (100% Intact Closed Shell + See-Through Glass) | Non-Destructive Interior Endoscope (`spatial_probe_3d`: `interior_endoscope`) |
+| :---: | :---: |
+| <img src="./docs/assets/shenzhen_metro_line11_exterior.jpg" width="410" alt="Shenzhen Metro Line 11 Intact 8-Car Exterior"/> | <img src="./docs/assets/shenzhen_metro_line11_endoscope.jpg" width="410" alt="Shenzhen Metro Line 11 Non-Destructive Interior Endoscope"/> |
+| `WT=ok` · 122 parts · 563,490 tris · Intact closed body & roof AC (`deepseek-v4.1-flash`) | `2×2` Wide-Angle Saloon Endoscope inside enclosed Car #5 (zero shell cutting) |
 
 ---
 
 ## Overview / 项目简介
 
-**OmniRattle Studio** is a strictly **frontend–backend decoupled**, verifiable multi-domain engineering AI agent product powered by **Laravel Rust 0.5** (`laravel::ai`) and the Rattle-verified **`bndrwe/bob`** solid/rigging/path-tracing kernel:
+**OmniRattle Studio** is a **frontend–backend decoupled**, verifiable multi-domain engineering AI agent platform built on **Laravel Rust 0.5** (`laravel::ai`) and the Rattle-verified **`bndrwe/bob`** (`CPU` + `bob-gpu`) solid/rigging/path-tracing kernel, packaged both as a **single zero-config executable (`omnirattle-studio.exe`)** and as modular microservices:
 
-- **Default Instantiation (`3d-studio`)**: ~1 ms mathematical watertightness verification (`WT=ok`), volumetric CSG helper & Z-fighting detection, character rigging (`@rig` / `@anim` + multi-frame Swept-AABB CCD collision auditing), live `.glb` / `.stl` / `.obj` / `.3mf` CAD export, local `0-CU` CPU/GPU path-tracing, and zero-mount Google Colab cloud GPU master rendering (`L4` / `G4` 96GB Blackwell / `A100` 80GB / `H100` 80GB) accelerated by **[`EthanBird/fastcolab`](https://github.com/EthanBird/fastcolab)**.
-- **Pluggable `DomainCartridge` SPI**: Extensible without touching the core agent runtime — ships with active reference cartridges for **PCB EDA** (`pcb-eda`, DRC/ERC clearance verification & SVG layout) and **Blood Vibe Coding** (`vibe-blood`, inspired by `anomalyco/blood` property-tested rapid synthesis).
-- **Autonomous Subagent Orchestration & Live Harness Progress Narratives**: The main coordinator (`DirectorBunnyAgent`) dynamically decides when to act directly versus spawning isolated specialist subagents (`spawn_subagent`, `spawn_parallel_subagents`, `send_subagent_input`, `wait_subagents`) with dedicated context windows, live **Step Checklists (`Plan`)**, **Status Narratives & Interim Commentary (`report_progress`)**, **Tool Result Micro-Digests** (`WT=ok · 3 部件 · Φ=0.96`), chronologically interleaved segmented thinking blocks, deterministic per-conversation run state machines (`2.5s` keep-alive heartbeats + F5/reconnect snapshot rehydration), and 5-layer self-healing SSE transport recovery.
-- **Tag-Driven Multimodal Media Inspection (`inspect_media`) & Workspace Downloader (`download_file`)**: Model-capability-tagged (`text`, `image`, `video`, `audio`, `pdf`) media understanding enabling agents to inspect their own ray-traced renders, 4-view sheets, MP4 animations, audio spectrograms, and downloaded references, backed by deterministic exposure/clipping/`ffprobe` signal telemetry.
-- **Live Internet Search, Docs Lookup & Built-in [`taehnkim/webxtract`](https://github.com/taehnkim/webxtract) ML Extractor**: First-class `web_search` (zero-key multi-source live search), `docs_lookup` (Context7 / `docs.rs` / GitHub official technical documentation), and `web_extract` powered by an embedded zero-dependency **`taehnkim/webxtract` v0.0.7** local GBDT ML DOM model (`~99 KB` gzipped, ~4 ms extraction into clean Markdown, code blocks, and equations).
-- **Extensible Skills (`SKILL.md`) & Hot-Pluggable GitHub Plugin System**: Built-in domain playbooks (`animation-choreography`, `pbr-lighting-materials`, `mechanical-cad-printing`, `web-research-workflow`) plus live GitHub repo / URL / 1-click catalog installation of custom Skills & executable Node/HTTP/Template Plugins (`plugin.json`).
-- **LAN-Ready Out of the Box**: Both the headless Rust API (`0.0.0.0:8787`) and standalone React Studio (`0.0.0.0:5173`) bind to all interfaces by default, with automatic browser `window.location.hostname` API discovery across LAN workstations, laptops, and tablets.
+- **Default Instantiation (`3d-studio`)**:
+  - **Mathematical Watertightness (`WT=ok`) & Coplanar Z-Fighting Oracle**: Fast manifold verification, un-prefixed CSG helper & boolean-union overlap auditing, automatic `Bob-Pipe` operator-precedence normalization, and line/column caret (`^`) syntax diagnostics.
+  - **Adaptive HD/2K/4K `bob-gpu` Rendering & 6-Mode Non-Destructive 3D Spatial Probe (`spatial_probe.rs`)**: Hardware-accelerated HD live previews (`1280×720` / `1152×864 @ 24 spp` on `bob-gpu`, up to `4K @ 512 spp` master renders), backdrop-decoupled subject framing, and human-like multi-angle external + internal inspection (`orbit_6view`, `interior_endoscope`, `section_cutaway`, `zoom_macro`, `xray_peel`, `hd_hero`) with retinal pixel bounding-box telemetry — allowing agents and users to inspect enclosed interiors **without cutting holes in the model's outer shell**.
+  - **Assembly BOM Decomposition, 60 FPS 3-Stage Exploded View & Bambu Lab P2S 3D Printing (`assembly_print.rs`, `bambu_printer.rs`)**: Automatic part classification (`printable` / `hardware_cots` / `environment`), interactive 60 FPS exploded view (`爆炸图` + `零件树`), `256 × 256 × 256 mm` Shelf-FFD multi-plate auto-packing, pure-Rust `.3mf` export, optional Bambu Studio / OrcaSlicer CLI slicing bridge, and direct LAN Developer Mode **`FTPS (:990)` + `MQTT/TLS (:8883)`** integration for **Bambu Lab P2S** printers.
+  - **Multi-Act 3D Animation & Zero-Mount Colab Multi-GPU Fabric (`native_colab.rs`)**: `@rig` / `@anim` keyframe choreography, `3×2` storyboard filmstrip + Swept-AABB CCD collision auditing, local `0-CU` `.mp4` / `.gif` rendering, and 100% pure-Rust Google Colab cloud GPU execution (`T4` / `L4` / `G4` 96GB / `A100` 80GB / `H100` 80GB) for Rattle `.rt` / `.antt` proofs and OptiX master renders.
+- **In-Process Pure-Rust TypeScript + `math3d` Compute Sandbox & Scoped Workspace Files (`workspace_sandbox.rs`)**: Embedded `swc_ts_fast_strip` + `boa_engine` (`ES2024` + TypeScript) executing parametric geometry generators, kinematics, gear/spline math, and `bob.*` / `fs.*` workspace scripts directly in Rust with zero Python/Node environment bloat, paired with scoped `workspace_read_file` / `write_file` / `edit_file` / `analyze_file` tools and an interactive **项目文件** IDE tab.
+- **Crash-Resilient Durable Agent Loop & Autonomous Subagents**: SQLite WAL run checkpointing (`agent_run_checkpoints`), cold-boot power-loss reconciliation & automatic background resume, multi-epoch execution without artificial single-turn step ceilings, thinking-stall watchdog, exponential-backoff mid-stream SSE retry, autonomous specialist subagents (`spawn_subagent`, `spawn_parallel_subagents`, `send_subagent_input`, `wait_subagents`), and live Harness Progress Narratives (`report_progress`).
+- **Pluggable `DomainCartridge` SPI**: Ships alongside active reference cartridges for **PCB EDA** (`pcb-eda`, DRC/ERC clearance verification & SVG layout) and **Blood Vibe Coding** (`vibe-blood`, inspired by `anomalyco/blood`).
 
 ---
 
@@ -42,81 +49,97 @@
 
 ```mermaid
 flowchart LR
-    subgraph Frontend["Standalone Web Studio (0.0.0.0:5173)"]
-        UI["Project -> Multi-Conversation Tree\n0ms Optimistic Chat & Subagent Cards"]
-        VP["Calibrated Three.js PBR Viewport\nRoomEnvironment IBL + AgX + Wood Shader"]
-        CE["Dual-Surface Code & Timeline Co-Editor\nHumanAnchor Compaction-Immune Locks"]
+    subgraph Frontend["Decoupled React 19 + Three.js Studio (:5173 or Embedded :8787)"]
+        UI["Project -> Multi-Conversation Tree\n0ms Optimistic Chat, Subagents & Progress Cards"]
+        VP["Calibrated Three.js PBR + GTAO Viewport\n3-Stage Exploded View, 60fps Section & Endoscope"]
+        WK["Dual-Surface .pipe Co-Editor, Workspace Files IDE\nSpatial Probe Gallery & Bambu P2S Print Studio"]
     end
 
-    subgraph Backend["Headless Rust Agent Microservice (0.0.0.0:8787)"]
-        GW["Axum REST + SSE Gateway\nBLAKE3 Eval Cache (<1ms Thread Switch)"]
-        DIR["DirectorBunny Coordinator\n(Laravel Rust 0.5 laravel::ai)"]
+    subgraph Backend["Rust Agent Server (0.0.0.0:8787 · Laravel Rust 0.5)"]
+        GW["Axum REST + SSE Gateway\nBLAKE3 Eval Cache & WAL Crash Checkpoints"]
+        DIR["DirectorBunny Coordinator\nMulti-Epoch Loop + Stall Watchdog + Auto-Retry"]
         SUB["Autonomous Subagent Pool\nspawn_subagent / parallel / send_input / wait"]
-        PTC["ES2024 JavaScript PTC Sandbox\n(Zero-FS / Zero-Net node:vm)"]
-        VER["Zero-Trust 4-View Verifier\n& Dense Potential Step Middleware"]
-        VLT["AES-256-GCM Credential Vault\n14 Providers + Live /models Sync"]
+        TS["In-Process Pure-Rust TS/JS Sandbox\nswc_ts_fast_strip + boa_engine + math3d"]
+        PRB["Non-Destructive 3D Spatial Probe\n6-View / Interior Endoscope / World Bisect"]
+        FAB["Assembly BOM, 3MF Multi-Plate Packer\n& Bambu P2S LAN Driver (MQTT:8883 + FTPS:990)"]
+        VLT["AES-256-GCM Credential Vault\n16 Providers + Protocol Google OAuth"]
     end
 
     subgraph Domain["DomainCartridge SPI & Compute Fabric"]
-        BOB["bndrwe/bob (Rattle AnTT Kernel)\nWT=ok Solids, Rigging & Local Raytracer"]
+        BOB["bndrwe/bob + bob-gpu (Rattle AnTT Kernel)\nWT=ok Solids, Rigging & Adaptive HD/4K Raytracer"]
         PCB["pcb-eda & vibe-blood Cartridges"]
-        FC["EthanBird/fastcolab + Colab Multi-GPU\nZero-Mount /dev/shm L4 / G4 / A100 / H100"]
+        COL["Pure-Rust Native Colab Engine (Zero-Python)\nPersistent TLS Jupyter WS (L4 / G4 / A100 / H100)"]
     end
 
-    UI <-->|"CORS REST + SSE"| GW
-    VP <-->|"mtime-Cached .glb / .png"| GW
-    CE <--> GW
+    UI <-->|"CORS REST + Self-Healing SSE"| GW
+    VP <-->|"mtime-Cached .glb / .png / .3mf"| GW
+    WK <--> GW
     GW --> DIR
     DIR --> SUB
-    DIR --> PTC
-    DIR --> VER
+    DIR --> TS
+    DIR --> PRB
+    DIR --> FAB
     DIR --> VLT
     SUB --> BOB
+    TS --> BOB
+    PRB --> BOB
     DIR --> BOB
     DIR --> PCB
-    DIR -->|"Human Approval Gate"| FC
+    DIR -->|"Human CU Approval Gate"| COL
 ```
 
 ---
 
 ## Key Features / 核心能力
 
-### 1. Autonomous Subagents & Three-Layer Agent Loop (`arXiv:2612.13801`)
-- **First-Class Subagent Lifecycle Tools**:
-  - `spawn_subagent(role, title, prompt, background)` — Spawns an isolated `explorer`, `sculptor`, `animator`, `prover`, `reviewer`, or custom specialist subagent with its own context window (`<= 8` steps) and domain tools (`subagent_read_spec`, `subagent_inspect_geometry`, `subagent_commit_script`, `subagent_run_js_ptc`).
-  - `spawn_parallel_subagents(tasks)` — Concurrently fans out `2–6` subagents via `tokio::task::JoinSet` and aggregates structured findings.
-  - `send_subagent_input(subagent_id, message)` — Sends follow-up instructions into an existing subagent's preserved conversation history.
-  - `wait_subagents(subagent_ids)` — Collects asynchronous background subagent reports.
-- **Token & Attention Efficiency**:
-  - Progressive domain spec disclosure (`bob spec` ~1k tokens on demand), BM25 `tool_search` deferred tool loading, and sandboxed ES2024 `async/await` JavaScript **Programmatic Tool Calling (PTC)**.
-  - Byte-frozen prompt prefixes across compaction windows, `0.6 L_max` automatic history compaction, `/btw` concurrent side questions, and a `<= 500`-token compaction-immune SQLite constraint ledger.
-- **Formal Dense Process Rewards & Speculative Tournament**:
-  - Potential-difference step shaping $r_t = \beta(\gamma \Phi(s_t) - \Phi(s_{t-1})) - \psi_{\text{cost}} - \psi_{\text{hack}}$ with anti-cheat AST scanning (`proved = False`, `unproved`, `axioms` hard-blocked) and **Tier-3 Best-of-$M$ Parallel Speculative `SceneArena` Fork Tournaments**.
+### 1. Non-Destructive 3D Spatial Probe, Interior Endoscope & Adaptive `bob-gpu` Rendering (`v0.6.0`)
+- **Adaptive Hardware-Accelerated Render Budget**: Replaces fixed low-res thumbnails with `resolve_adaptive_render_budget` (`1280×720` / `1152×864 @ 24 spp` live previews on `bob-gpu`; `1080p` / `2K` / `4K @ up to 512 spp` master renders) and automatic primary-subject bounding-box decoupling (`compute_primary_subject_bounds` excludes `ground*`, `skyline*`, `midrise*`, `rails`, `catenary*`, `trees*` and strips distant `fog=` in diagnostic panels).
+- **`diagnose_3d_spatial_structure` & `spatial_probe_3d` (6 Non-Destructive Modes)**:
+  - `orbit_6view`: `3×2` 360° surround elevation & roof/underbody contact sheet.
+  - `interior_endoscope`: Active raycast cavity autolocation places a `FOV 74°` `2×2` 4-way panorama camera *inside* enclosed carriages, rooms, or housings without modifying outer geometry.
+  - `section_cutaway`: Temporary world-space `bisect(normal, offset)` cross-section (handles regular solids, `array()`, and rotated `inst()` with AABB half-space pre-culling) evaluated on an ephemeral copy — never mutating `scene.pipe`.
+  - `zoom_macro`: Narrow-FOV (`12°–22°`) optical macro inspection of fine joints, fillets, bogies, or text engravings.
+  - `xray_peel`: Temporarily hides outer shell parts to inspect internal mechanisms in situ.
+  - `hd_hero`: High-sample hero framing with exact **Retinal Pixel Bounding-Box Telemetry** (`visible_pixels` + `[u_min, v_min, u_max, v_max]`) and optional VLM visual critique.
+- **Strict Physical Shell Integrity Guardrail & Interactive WebGL Inspection**: System-level enforcement keeping committed models 100% physically closed while offering real-time see-through transmissive glass windows, a 1-click **`零件树 -> 内窥`** first-person interior camera (`cam.near = 0.02m`), and an optional 60 FPS GPU **`剖切`** clipping-plane slider.
 
-### 2. 16 Multi-Vendor Model Channels + Protocol-Level Google OAuth & Incremental Continuation
-- **AES-256-GCM Encrypted Credential Vault** supporting **16 first-class channels**:
-  - **Google Antigravity (AGY) OAuth (`antigravity-oauth`)**: Native pure-Rust OAuth 2.0 PKCE (`127.0.0.1` auto-loopback + headless paste) and direct `Cloud Code v1internal` SSE protocol (`loadCodeAssist`, `fetchAvailableModels` with live per-model remaining quota `%`, and `streamGenerateContent?alt=sse` across `gemini-4-neon-*`, `gemini-4-carbon-*`, `gemini-4-hydrogen-*`, `gemini-3.1-pro-*`, `gemini-3-flash` with `thoughtSignature` session carry-forward).
-  - **Google AI Plan · OpenCode Independent Quota (`google-ai-plan`)**: Native pure-Rust **RFC 9449 ES256 DPoP (`dpop+jwt`) + PKCE** device-bound sign-in and direct `/v1beta/interactions:createPerUserQuota` streaming protocol (`gemini-helium`, `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`, `gemini-3.5-flash-lite`), utilizing Google AI Ultra's separate monthly allowance for third-party coding agents without consuming AGY quota.
-  - **OpenCode Go (`opencode-go`)**: Dual-protocol routing (`/responses` + `/chat/completions`) with **Incremental Continuation Mode** (`previous_response_id` delta items + `x-opencode-session` KV-cache affinity) and **5-Layer Self-Healing Mid-Stream SSE Recovery**.
-  - **MiniMax (`minimax`)**: Global (`api.minimax.io`) & CN (`api.minimaxi.com`) `MiniMax-M2.7` / Coding Plan endpoints with streaming `reasoning_content` & inline `<think>` splitter.
-  - **OpenAI Codex / ChatGPT OAuth 2.0 PKCE (`chatgpt-oauth`)**: Browser PKCE flow (paste-callback compatible for headless remote Linux hosts) + 1-click local CLI credential import.
-  - **DeepSeek** (`deepseek`, full `reasoning_content` multi-step tool-call preservation), **Anthropic Claude**, **OpenAI Platform**, **OpenCode Zen**, **Kimi Code**, **Z.AI (GLM)**, **OpenRouter**, **Google Gemini API**, **xAI Grok**, **Alibaba Bailian**, and local zero-key **Ollama / LM Studio**.
-- **Live `/models` Catalog Sync & Modality Capability Matrix**: One-click remote model list fetching, live quota badges, per-model modality capability tags (`image` / `video` / `audio` / `pdf`), configurable 6-role routing matrix, and optional 3D Spatial Aesthetics Protection Lock.
+### 2. Multi-Part BOM, 60 FPS Exploded View & Bambu Lab P2S 3D Printing (`v0.6.0`)
+- **Decoupled Part Hierarchy & Real-Time 3-Stage Exploded View**:
+  - `decompose_assembly_and_plan_3d_print` classifies parts into `printable`, `hardware_cots` (NEMA motors, fasteners, bearings, rails), and `environment`, auditing watertightness, wall thickness, and overhang risk.
+  - Interactive 60 FPS **`爆炸图`** slider (staged radial/axial explosion + dashed assembly guide lines) and **`零件树` (BOM)** drawer supporting per-part hide/show, 1-click `Solo`, `仅看打印件` filter, part focus, and interior endoscope entry.
+- **Multi-Plate `256 × 256 × 256 mm` Auto-Layout, Native `.3mf` & Slicer CLI Bridge**:
+  - Shelf-FFD 2D bin-packing onto **Bambu Lab P2S** build plates with configurable spacing, infill `%` & pattern (`gyroid`, `grid`, `honeycomb`, `cubic`), wall loops, layer height, brim, and tree/normal support delegation.
+  - Pure-Rust `.3mf` Open Packaging Conventions project generator (`export_bambu_3mf_plates`) + live **`P2S 热床摆盘`** 3D bed visualizer, with optional headless CLI delegation (`slice_3mf_with_external_slicer`) when **Bambu Studio** or **OrcaSlicer** is installed locally.
+- **Direct Bambu Lab P2S LAN Hardware Integration (`bambu_printer.rs`)**:
+  - AES-256-GCM encrypted printer profile storage (`IP`, `Serial Number`, `LAN Access Code`), implicit **`FTPS (:990)`** `.3mf` upload (with TLS session reuse on the data channel), and **`MQTT/TLS (:8883)`** real-time status telemetry (temperatures, progress `%`, layer count, AMS trays) plus explicit human-confirmed print start / pause / resume / stop (`bambu_p2s_printer_action`).
 
-### 3. Physically Calibrated Web 3D Viewport & Multi-Conversation Project Studio
-- **Calibrated Three.js PBR Pipeline**: `PMREMGenerator` + `RoomEnvironment` Image-Based Lighting (IBL), `AgXToneMapping`, three-point studio soft-shadow rig (`ShadowMaterial` ground contact catcher), ceramic clearcoat clamping, procedural wood-grain `CanvasTexture` + box-projected UV synthesis for `bob_shader: "wood"`, stripping of raw path-tracer `KHR_lights_punctual` blowouts, and 3 live lighting presets (`棚拍 Studio` / `晨光 Morning` / `工程 CAD`).
-- **Project $\rightarrow$ Multi-Conversation Management & `< 1 ms` Switching**:
-  - Hierarchical project tree with multiple nested conversations per project, inline rename, project cloning, 2-step delete confirmation, and topbar breadcrumb switcher.
-  - Backend `BLAKE3` script-hash evaluation cache + dedicated `GET /api/conversations/thread` (`~0.5 ms`) + frontend RAM cache & hover prefetching deliver `0 ms` zero-flicker conversation switching without reloading the 3D WebGL canvas.
+### 3. In-Process Pure-Rust TypeScript + `math3d` Compute Sandbox & Workspace Files (`v0.6.0`)
+- **Zero-Bloat Embedded TypeScript Runtime (`workspace_sandbox.rs`)**:
+  - Uses `swc_ts_fast_strip` + `boa_engine` (`v0.22`) inside the Rust binary — no Python virtualenvs, no `pip`/`npm` disk bloat, and no host shell access required.
+  - Ships a built-in **`math3d`** CAD/engineering standard library (3D vectors, `Mat4`, quaternions, involute gear tooth coordinates, NACA 4-digit airfoils, catenary curves, cubic splines, ISO metric clearance tables) and synchronous `bob.eval` / `bob.writeScene` / `bob.diagnoseSpatial` / `bob.probe` + scoped `fs.*` bridges.
+- **Scoped Workspace File Suite & IDE Tab (`WorkspaceFilesPane.tsx`)**:
+  - First-class tools (`workspace_list_files`, `workspace_read_file`, `workspace_write_file`, `workspace_edit_file`, `workspace_analyze_file`, `execute_typescript_code`) confined to `storage/workspaces/space_<id>/` with canonical path-traversal guards.
 
-### 4. Live Web Intelligence (`webxtract`), 3D Choreography Filmstrips & Plugin Hub
-- **Web Intelligence Suite**: `web_search`, `docs_lookup`, and `web_extract` (embedding [`taehnkim/webxtract`](https://github.com/taehnkim/webxtract) v0.0.7) available to both `DirectorBunnyAgent` and every autonomous subagent.
-- **Multi-Act 3D Animation Choreography & Storyboard Filmstrip**: Multi-segment `keys(t, [...], ease="spring"|"bounce"|"smooth")`, spline `follow(path, u, bank=...)` camera/part blocking, `@rig` (`skeleton`, `cycle`, `clips`, IK `reach`, `jiggle`), clickable keyframe beat markers & clip switching in `ThreeViewport`, and `preview_animation_filmstrip` (`3×2` 6-frame storyboard PNG + multi-frame Swept-AABB collision audit).
-- **Deterministic Run State Machine & Keep-Alive**: `Queued -> Planning -> Reasoning <-> ExecutingTools / DelegatingSubagents -> Verifying -> Completed` with `2.5s` `RunHeartbeat` SSE ticks, non-blocking `async_dispatch`, spinning indicators on running conversation titles, chronologically segmented thought blocks across tool turns, and instant `F5`/reconnect rehydration.
+### 4. Crash-Resilient Multi-Epoch Agent Runtime & Autonomous Subagents (`arXiv:2612.13801`)
+- **Power-Loss & Network-Drop Resilience**:
+  - Step-level SQLite WAL checkpointing (`agent_run_checkpoints`), startup orphan reconciliation (`reconcile_interrupted_runs_on_startup`), and automatic background resume (`spawn_boot_auto_recovery`) after unexpected process termination or power loss.
+  - Multi-epoch continuation (no artificial 16/32-step cutoff on large multi-car or multi-joint assemblies), **Thinking-Stall Watchdog** against infinite pure-reasoning loops, and multi-attempt exponential-backoff SSE stream/tool retry.
+- **Autonomous Subagent Orchestration & Live Harness Narratives**:
+  - `spawn_subagent`, `spawn_parallel_subagents`, `send_subagent_input`, and `wait_subagents` with dedicated subagent context windows, live **Step Checklists (`Plan`)**, **Status Narratives (`report_progress`)**, **Tool Micro-Digests**, chronologically interleaved segmented thought blocks, and `2.5s` `RunHeartbeat` keep-alive ticks.
+- **Dense Potential Process Rewards & Speculative `SceneArena` Tournaments**:
+  - Step reward shaping $r_t = \beta(\gamma \Phi(s_t) - \Phi(s_{t-1})) - \psi_{\text{cost}} - \psi_{\text{hack}}$ with Rattle AST anti-cheat scanning and Best-of-$M$ speculative `SceneArena` forks.
 
-### 5. 100% Pure-Rust Zero-Python Google Colab Rattle/AnTT & Multi-GPU Engine
-- **In-Process Rust Colab Control Plane & Persistent WebSocket Kernel Pool (`native_colab.rs`)**: Zero host `python.exe` or `colab.exe` subprocesses — directly negotiates Colab Tunnel assignments (`T4` / `L4` / `G4` 96GB / `A100` 80GB `HIGH_RAM` / `H100` 80GB), reuses persistent `tungstenite` TLS Jupyter WebSockets (`~5.6s` warm Rattle `.rt` / `.antt` formal proof & CUDA execution), and runs an in-process Tokio idle-TTL GPU reaper that strictly protects resident CPU sessions.
-- Built-in [`EthanBird/fastcolab`](https://github.com/EthanBird/fastcolab) OAuth token compatibility, structured Compute Unit (CU) balance & hourly burn-rate telemetry, human-in-the-loop CU approval cards (`Agent::resume_approvals`), and zero-`drive.mount()` Google Drive v3 REST API streaming into `/dev/shm`.
+### 5. 16 Multi-Vendor Model Channels, Multimodal Inspector & Web Intelligence
+- **16 Encrypted Provider Channels**:
+  - **Google Antigravity (AGY) OAuth (`antigravity-oauth`)**: Native Rust OAuth 2.0 PKCE + direct `Cloud Code v1internal` SSE protocol (`loadCodeAssist`, live model quota `%`, `thoughtSignature` carry-forward).
+  - **Google AI Plan · OpenCode Independent Quota (`google-ai-plan`)**: Native **RFC 9449 ES256 DPoP + PKCE** sign-in and `/v1beta/interactions:createPerUserQuota` streaming.
+  - **OpenCode Go (`opencode-go`)**: Dual `/responses` + `/chat/completions` routing with `previous_response_id` incremental continuation and 5-layer self-healing SSE recovery.
+  - **MiniMax (`minimax`)**, **OpenAI Codex / ChatGPT OAuth PKCE (`chatgpt-oauth`)**, **DeepSeek**, **Anthropic Claude**, **OpenAI Platform**, **OpenCode Zen**, **Kimi Code**, **Z.AI (GLM)**, **OpenRouter**, **Google Gemini API**, **xAI Grok**, **Alibaba Bailian**, and local **Ollama / LM Studio**.
+- **Multimodal Media Understanding & Web Intelligence**:
+  - Capability-tagged `inspect_media` (`image`, `video`, `audio`, `pdf` + deterministic histogram/exposure telemetry) and `download_file`.
+  - `web_search`, `docs_lookup`, and `web_extract` embedding **[`taehnkim/webxtract`](https://github.com/taehnkim/webxtract) v0.0.7**, plus **9 built-in `SKILL.md` playbooks** and live GitHub Skill/Plugin installation.
+- **100% Pure-Rust Google Colab Multi-GPU Engine (`native_colab.rs`)**:
+  - Zero host `python.exe` subprocesses — persistent TLS Jupyter WebSockets, automatic idle-TTL GPU reaper (strictly preserving resident CPU sessions), [`EthanBird/fastcolab`](https://github.com/EthanBird/fastcolab) OAuth compatibility, CU burn-rate telemetry, human CU approval gates, and zero-`drive.mount()` Google Drive v3 REST streaming into `/dev/shm`.
 
 ---
 
@@ -124,25 +147,28 @@ flowchart LR
 
 ### Option A: Single-Binary Zero-Config Launch (Recommended / 单文件开箱即用)
 
-Download **`omnirattle-studio.exe`** from **[GitHub Releases](https://github.com/EthanBird/omnirattle-studio/releases)** — the React + Three.js Web Studio, Rust Multi-Agent Runtime, `bndrwe/bob` CPU & GPU 3D kernel, and `fastcolab` are all compiled into **one single standalone executable**!
+Download **`omnirattle-studio.exe`** from **[GitHub Releases](https://github.com/EthanBird/omnirattle-studio/releases)**. The compiled React 19 + Three.js Web Studio, Rust Multi-Agent Runtime, `bndrwe/bob` (`CPU` + `bob-gpu`) 3D kernel, pure-Rust TypeScript + `math3d` engine, 9 built-in `SKILL.md` playbooks, and `fastcolab` runtime are all bundled inside **one standalone executable**:
 
-- **Double-click `omnirattle-studio.exe`** (or run `.\omnirattle-studio.exe` in a terminal):
-  1. Automatically binds `0.0.0.0:8787` (accessible locally at `http://localhost:8787` and across your LAN at `http://<YOUR-LAN-IP>:8787`).
-  2. Transparently extracts the embedded `bob` 3D ray-tracing kernel into `./storage/.runtime/` on first boot.
-  3. **Automatically opens `http://localhost:8787` in your default browser!**
+1. **Double-click `omnirattle-studio.exe`** (or run `.\omnirattle-studio.exe`):
+   - Binds `0.0.0.0:8787` by default (accessible locally at `http://localhost:8787` and on your LAN at `http://<YOUR-LAN-IP>:8787`).
+   - Transparently unpacks the embedded `bob` / `bob-gpu` 3D kernel and built-in skills into `./storage/.runtime/` on first launch.
+   - Automatically opens `http://localhost:8787` in your default browser.
 
 ```powershell
 # Custom port or headless server mode (without opening browser):
 .\omnirattle-studio.exe --port 9000
-.\omnirattle-studio.exe --headless
+.\omnirattle-studio.exe --no-open
 ```
+
+#### Optional Host Tools (Graceful Fallback When Absent)
+- **`ffmpeg`** *(optional, on `PATH`)*: Stitches multi-panel `2×2` / `3×2` contact sheets (`contact-sheet`, `orbit_6view`, `interior_endoscope`, `filmstrip`) into single composite PNGs and encodes local `.y4m` renders to H.264 `.mp4` (falls back to individual panel PNGs / `.gif` if absent).
+- **`Bambu Studio` or `OrcaSlicer`** *(optional desktop install)*: Auto-discovered for local headless G-code & tree-support slicing (`.gcode.3mf`); without it, OmniRattle still generates standard multi-plate `.3mf` project files ready to open in any slicer.
 
 ### Option B: Build from Source & Decoupled Frontend/Backend Dev Mode
 
-#### Prerequisites
-- **Rust** `1.85+` (`cargo`)
-- **Node.js** `20+` & **pnpm** `9+` (for frontend hot-reload dev/build and the JS PTC `node:vm` sandbox)
-- *(Optional)* Python `3.10+` with `uv tool install google-colab-cli` for live Google Colab GPU dispatching
+#### Build Prerequisites
+- **Rust** `1.85+` (`cargo`, Rust 2024 edition)
+- **Node.js** `20+` & **pnpm** `9+` *(required at build time to bundle `frontend/dist`, or for hot-reload frontend development)*
 
 #### Build All-in-One Single Executable (`omnirattle-studio.exe`)
 ```bash
@@ -150,7 +176,7 @@ cd frontend && pnpm install && pnpm run build && cd ..
 cargo build --release --ignore-rust-version --bin omnirattle-studio
 ```
 
-#### Or Run Decoupled Frontend (`:5173`) + Backend (`:8787`) for Hot-Reload Development
+#### Run Decoupled Frontend (`:5173`) + Backend (`:8787`) for Hot-Reload Development
 ```powershell
 # Terminal 1 — Rust Agent Server (0.0.0.0:8787)
 .\start-backend.ps1 --no-open
@@ -174,17 +200,32 @@ omnirattle-studio/
 ├── agent-core/
 │   └── cartridge-spi/             # DomainCartridge trait, 64-byte SceneArena ABI & Dense Potential Rewards
 ├── cartridges/
-│   ├── cartridge-3d-studio/       # Rattle/Bob 3D driver, Z-fighting/Swept-CCD oracle & Colab GPU dispatcher
-│   ├── cartridge-pcb-eda/         # PCB EDA DRC/ERC verification & SVG layout cartridge
+│   ├── cartridge-3d-studio/       # Rattle/Bob-GPU 3D driver, adaptive HD/4K render, precedence normalizer & Colab OptiX worker
+│   ├── cartridge-pcb-eda/         # PCB EDA DRC/ERC clearance verification & SVG layout cartridge
 │   └── cartridge-vibe-blood/      # Blood rapid synthesis & property-testing cartridge
-├── web-gateway/                   # Headless Rust Agent Server (Laravel Rust 0.5 + Subagents + 14 Providers)
-├── frontend/                      # Standalone React 19 + TypeScript + Three.js PBR Web Studio (Vite 6)
+├── web-gateway/                   # Rust Agent Server (Laravel Rust 0.5, 16 Providers, Subagents, TS Sandbox, Spatial Probe & Bambu P2S)
+│   └── src/
+│       ├── agents.rs              # Multi-epoch DirectorBunny coordinator, subagents, stall watchdog & anti-mutilation guardrails
+│       ├── spatial_probe.rs       # 6-mode non-destructive 3D spatial probe, raycast interior endoscope & world-space bisect
+│       ├── assembly_print.rs      # Multi-part BOM classifier, 3-stage explosion solver, Shelf-FFD packer & pure-Rust .3mf builder
+│       ├── bambu_printer.rs       # Bambu Lab P2S LAN Developer Mode FTPS (:990) uploader & MQTT/TLS (:8883) controller
+│       ├── workspace_sandbox.rs   # Pure-Rust swc_ts_fast_strip + boa_engine TypeScript/math3d compute & scoped workspace file tools
+│       ├── native_colab.rs        # Pure-Rust zero-Python Google Colab Tunnel & persistent TLS Jupyter WebSocket engine
+│       └── google_oauth_protocols.rs # Native AGY Cloud Code v1internal PKCE & OpenCode RFC 9449 ES256 DPoP protocols
+├── frontend/                      # Standalone React 19 + TypeScript + Three.js AgX/GTAO PBR Studio (Vite 6)
+│   └── src/components/
+│       ├── ThreeViewport.tsx      # Calibrated PBR/GTAO canvas, see-through glass, 60fps exploded view, section plane & cabin endoscope
+│       ├── Print3dStudioPane.tsx  # Bambu Lab P2S multi-plate layout, slicing parameters, 3MF export & live LAN printer console
+│       ├── WorkspaceFilesPane.tsx # Scoped per-project workspace file explorer, code editor & TypeScript runner
+│       └── ArtifactStudioDrawer.tsx # Co-editor, Spatial Probe gallery, 4-view inspector, Skills/Plugins hub & Routing Matrix
 ├── vendor/
 │   ├── bob/                       # Prebuilt cross-platform Rattle/Bob CPU & GPU binaries (Linux + Windows)
-│   ├── fastcolab/                 # EthanBird/fastcolab native Rust Colab accelerator
+│   ├── fastcolab/                 # EthanBird/fastcolab native Rust Colab companion
 │   └── webxtract/                 # Embedded taehnkim/webxtract v0.0.7 zero-dependency ML DOM extractor
-├── skills/                        # Built-in SKILL.md playbooks (3D choreography, PBR lighting, CAD, web research)
-└── docs/assets/                   # Verified ray-traced & 4-view showcase renders
+├── skills/                        # 9 built-in SKILL.md playbooks (bob, rattle, antt, spatial-inspection-and-cutaway, bambu-p2s-3d-printing, ...)
+├── docs/assets/                   # Verified ray-traced, 4-view & interior endoscope showcase renders
+├── CHANGELOG.md                   # Truthful version-by-version engineering changelog
+└── THIRD_PARTY_NOTICES.md         # Upstream open-source attributions & interoperability notices
 ```
 
 ---

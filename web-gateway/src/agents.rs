@@ -9,13 +9,12 @@
 //!     and Real-Time `StudioSseEvent` Streaming + Pause/Resume High-Stakes Tool Approval!
 
 use crate::codex_provider::build_provider_target;
-use crate::ptc_js::{PtcJsHostContext, run_ptc_javascript_sandbox};
+use crate::ptc_js::PtcJsHostContext;
+use crate::workspace_sandbox::WorkspaceEditHunk;
 use crate::routing::{DynamicRoutingPolicy, RoleBinding, is_certified_aesthetic_frontier_model};
-use crate::runtime_bus::{
-    PlanStepItem, RunStatePhase, RuntimeEventBus, StudioSseEvent, TurnTimelineSegment,
-};
+use crate::runtime_bus::{PlanStepItem, RunStatePhase, RuntimeEventBus, StudioSseEvent};
 use crate::store::{
-    BunnyTaskRecord, ColabJobRecord, DecryptedProviderAuth, StudioStore,
+    AgentRunJournalRecord, BunnyTaskRecord, ColabJobRecord, DecryptedProviderAuth, StudioStore,
 };
 use crate::token_layer::{
     DeferredExecEnv, DeferredToolRegistry, PtcStepOp, coerce_arguments_lossless,
@@ -46,7 +45,7 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
 use uuid::Uuid;
@@ -294,8 +293,14 @@ pub struct FormalIncentiveLoopMiddleware {
 
 impl Middleware for FormalIncentiveLoopMiddleware {
     async fn handle(&self, step: PendingStep, next: Next) -> laravel::Result<StepResult> {
+        // Guard against runaway net (uncached + output) token consumption without penalizing
+        // prompt-cached prefix hits across multi-step 3D engineering loops!
+        let net_uncached_and_out = step
+            .usage()
+            .uncached_input_tokens()
+            .saturating_add(step.usage().output_tokens);
         if self.cancelled.load(Ordering::SeqCst)
-            || step.usage().total_tokens() >= self.max_total_tokens
+            || (self.max_total_tokens > 0 && net_uncached_and_out >= self.max_total_tokens)
         {
             return Ok(StepResult::stop());
         }
@@ -414,6 +419,21 @@ async fn evaluate_and_commit_script_live(
             phi,
             wt_ok,
             &diff.compact_observation,
+        );
+
+        // Mirror committed primary script into the project's isolated workspace sandbox (`scene.pipe` / `board.pcb` / `app.blood`)
+        let primary_ws_file = match cartridge_id {
+            "pcb-eda" => "board.pcb",
+            "vibe-blood" => "app.blood",
+            _ => "scene.pipe",
+        };
+        let _ = crate::workspace_sandbox::ws_write_file(
+            &state.workspace_root,
+            &state.artifacts_dir,
+            space_id,
+            primary_ws_file,
+            script,
+            true,
         );
 
         let glb_url =
@@ -660,7 +680,8 @@ impl Agent for AestheticSculptorAgent {
             "2. Overlapping solids must penetrate slightly or join via `add()` so `WT=ok` holds with zero hover-gaps and zero coplanar Z-fighting.\n",
             "3. Cutters in `cut()` must pass completely through walls.\n",
             "4. Static vs. Animated 3D Rule: For static 3D modeling requests (when no animation/motion is requested), ALWAYS use `render(frames=1, size=(640, 640), spp=32)` with a fixed `camera(...)` and static transforms — NEVER add `rot(..., t)` turntable spinning or orbiting camera unless animation was requested!\n",
-            "5. Call `sculptor_load_bob_spec` if you need exact Bob syntax, and always verify with `evaluate_modeling_script` until `ok == true` and `watertight_ok == true`."
+            "5. Bob-Pipe Critical Grammar: `+` and `-` bind tighter than `|`, so ALWAYS wrap piped shapes in parens before `+`/`-`: write `((a | bevel(...)) + (b | move(...)))`, NEVER `(a | bevel(...) + b)`. Also `top_rim`/`bottom_rim`/`outer_rim` bevel edges face Z, so on X/Y cylinders either bevel along Z before rotating or use `bevel(all, r)`.\n",
+            "6. Call `sculptor_load_bob_spec` once per needed topic (do not reload already-seen specs) and verify with `evaluate_modeling_script` until `ok == true` and `watertight_ok == true`."
         )
         .into()
     }
@@ -704,7 +725,7 @@ impl Agent for AestheticSculptorAgent {
     }
 
     fn stop_when(&self) -> Vec<Stop> {
-        vec![Stop::after_steps(10)]
+        vec![Stop::after_steps(18)]
     }
 }
 
@@ -807,7 +828,7 @@ impl Agent for CinematographerAnimatorAgent {
     }
 
     fn stop_when(&self) -> Vec<Stop> {
-        vec![Stop::after_steps(8)]
+        vec![Stop::after_steps(16)]
     }
 }
 
@@ -938,7 +959,7 @@ impl Agent for RattleFormalProverAgent {
     }
 
     fn stop_when(&self) -> Vec<Stop> {
-        vec![Stop::after_steps(6)]
+        vec![Stop::after_steps(12)]
     }
 }
 
@@ -1023,7 +1044,7 @@ impl Agent for ExploreIndexerAgent {
     }
 
     fn stop_when(&self) -> Vec<Stop> {
-        vec![Stop::after_steps(4)]
+        vec![Stop::after_steps(8)]
     }
 }
 
@@ -1653,6 +1674,7 @@ async fn rattle_prove_and_compile(
     /// Seconds to keep the Colab session warm for sub-3s consecutive Rattle/AnTT iterations (default `240`; `0` = immediate release).
     keep_warm_sec: Option<u64>,
 ) -> laravel::Result<Value> {
+    let _long_op_lease = agent.state.event_bus.acquire_long_op_lease(&agent.run_id);
     ctx.progress("Executing Anthropic `antt check --no-cache` + Rattle `.rt` native Linux build on Google Colab...");
     crate::rattle_colab::verify_and_run_rattle_module(
         &agent.state.workspace_root,
@@ -1912,14 +1934,14 @@ async fn render_animation_video(
     }))
 }
 
-/// Directly evaluate and commit a workspace modeling/PCB/Blood script, hot-reloading the live Web UI canvas!
+/// Directly evaluate and commit a workspace modeling/PCB/Blood script, hot-reloading the live Web UI canvas and rendering an adaptive HD Bob-GPU preview (`1024x768` / `1280x720` @ `24 spp`)!
 #[ai::tool]
 async fn evaluate_workspace_script(
     agent: &DirectorBunnyAgent,
     ctx: ToolContext,
     /// Complete Bob `.pipe` (or active cartridge) script to evaluate, check invariants, and commit to live viewport.
     script: String,
-    /// Whether to render a fast Tier-1 400px path-traced preview PNG (`0 CU`).
+    /// Whether to render an adaptive HD path-traced preview PNG (`0 CU`).
     render_preview: bool,
 ) -> laravel::Result<Value> {
     ctx.progress("Evaluating script & updating live 3D/PCB/Blood viewport...");
@@ -1937,6 +1959,170 @@ async fn evaluate_workspace_script(
     .map_err(|e| laravel::abort_with(422, e))
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Schema)]
+pub struct ClearancePairArg {
+    /// First solid part variable name (e.g. `"j1_bull_gear"` or `"int_mid_seats"`).
+    pub part_a: String,
+    /// Second solid part variable name (e.g. `"j1_brass_pinion"` or `"int_mid_floor"`).
+    pub part_b: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Schema)]
+pub struct SectionSliceArg {
+    /// Solid part variable name to slice horizontally at height `z_m`.
+    pub part: String,
+    /// Z height in metres for exact 2D cross-section area & closed-loop topology audit.
+    pub z_m: f64,
+}
+
+/// Scan the 3D scene from 6 exterior angles to detect **occluded internal parts** (e.g. metro saloon seats, grab poles, straps, LCDs, internal gears, bearings, PCBs with `0` exterior pixels), identify enclosing outer shells, filter out giant skylines/grounds, run exact triangle-mesh `clearance(a, b)` & `section(part, z)` measurements, and generate ready-to-run `spatial_probe_3d` camera & cutaway recipes!
+#[ai::tool]
+async fn diagnose_3d_spatial_structure(
+    agent: &DirectorBunnyAgent,
+    ctx: ToolContext,
+    /// Optional pairs of part names to measure exact signed triangle-mesh clearance in metres via Bob `clearance(a, b)`.
+    clearance_pairs: Option<Vec<ClearancePairArg>>,
+    /// Optional horizontal `section(part, z_m)` queries returning exact 2D cross-sectional area and loop count.
+    section_slices: Option<Vec<SectionSliceArg>>,
+) -> laravel::Result<Value> {
+    ctx.progress("Scanning 360° exterior occlusion, interior cavities, enclosing shells & exact mesh clearances...");
+    let (_, script) = agent
+        .state
+        .store
+        .get_space_script_and_cartridge(agent.space_id)
+        .map_err(|e| laravel::abort_with(404, e))?;
+    let req = crate::spatial_probe::SpatialDiagnoseRequest {
+        clearance_pairs: clearance_pairs
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| crate::spatial_probe::ClearancePairQuery {
+                part_a: c.part_a,
+                part_b: c.part_b,
+            })
+            .collect(),
+        section_slices: section_slices
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| crate::spatial_probe::SectionSliceQuery {
+                part: s.part,
+                z_m: s.z_m,
+            })
+            .collect(),
+    };
+    crate::spatial_probe::diagnose_spatial_hierarchy_and_occlusion(
+        &agent.state.vendor_bob_dir,
+        &script,
+        &req,
+    )
+    .await
+    .map_err(|e| laravel::abort_with(422, e))
+}
+
+/// Non-destructively inspect ANY external or internal detail of the 3D model like a human engineer (NEVER mutates `scene.pipe`!) using high-resolution Bob-GPU rendering (`HD 1280p` / `2K 1080p` / `4K 1440p`), returning the rendered PNG URL, exact per-part retinal pixel coverage & screen bounding boxes `[l,t,r,b]`, and optional VLM visual critique!
+/// Modes (`mode`):
+///   - `"orbit_6view"`: Subject-focused (skyline/fog-immune!) `3x2` 6-angle 360° sheet (`Hero`, `Rear`, `Front`, `Right`, `Top`, `Bottom Underside`).
+///   - `"interior_endoscope"`: Step INSIDE a train carriage, cab, room, building, or housing with auto-calibrated cabin lighting & `2x2` 4-way interior panorama (`Forward`, `Backward`, `Side`, `Ceiling`)!
+///   - `"section_cutaway"`: Slice a 3D cutaway via Bob `bisect` (`cut_axis`: `"diagonal"` | `"y"` | `"x"` | `"z"`; `cut_shells_only = true` peels only outer walls/roofs/glass while keeping interior seats/poles/gears intact; `false` slices a true cross-section!).
+///   - `"zoom_macro"`: Telephoto close-up zoom onto `target_parts` or `camera_look` from `(azimuth_deg, elevation_deg, fov_deg)`.
+///   - `"xray_peel"`: Temporarily strip `hide_parts` or isolate `solo_parts` to inspect hidden mechanisms unobstructed.
+///   - `"hd_hero"`: Render crisp HD / 2K / 4K presentation frame.
+#[allow(clippy::too_many_arguments)]
+#[ai::tool]
+async fn spatial_probe_3d(
+    agent: &DirectorBunnyAgent,
+    ctx: ToolContext,
+    /// Probe mode: `"orbit_6view"` | `"interior_endoscope"` | `"section_cutaway"` | `"zoom_macro"` | `"xray_peel"` | `"hd_hero"`.
+    mode: String,
+    /// Resolution tier: `"hd"` (`1280x720 / 1280x960 @ 32spp`, default), `"2k"` (`1920x1080 @ 56spp`), `"4k"` (`2560x1440 @ 88spp`), or `"draft"`.
+    quality_tier: Option<String>,
+    /// Optional target part names to zoom into (`zoom_macro`), step inside (`interior_endoscope`), or center a cutaway on (`section_cutaway`).
+    target_parts: Option<Vec<String>>,
+    /// Optional outer shell/obstacle part names to temporarily hide via `del("...")`.
+    hide_parts: Option<Vec<String>>,
+    /// Optional part names to solo (`xray_peel` hides all other parts).
+    solo_parts: Option<Vec<String>>,
+    /// Optional explicit camera position `[x, y, z]` in metres (Bob Z-up).
+    camera_at: Option<Vec<f64>>,
+    /// Optional explicit camera target `[x, y, z]` in metres.
+    camera_look: Option<Vec<f64>>,
+    /// Optional vertical FOV in degrees (`14..90`, e.g. `22` for macro zoom, `70` for interior cabin walkthrough).
+    fov_deg: Option<f64>,
+    /// Optional orbit azimuth in degrees (`0` = front `-Y`, `90` = right `+X`, `180` = rear `+Y`, `-90` = left `-X`).
+    azimuth_deg: Option<f64>,
+    /// Optional orbit elevation in degrees (`-85..+85`, e.g. `-20` for underside bogie inspection, `25` for isometric).
+    elevation_deg: Option<f64>,
+    /// Optional camera distance multiplier (`0.3..3.5`, default `1.0`).
+    distance_scale: Option<f64>,
+    /// For `"interior_endoscope"`: render a `2x2` 4-direction cabin panorama (`Forward`, `Backward`, `Side`, `Ceiling`, default `true` unless `camera_look` is explicit).
+    panorama_4way: Option<bool>,
+    /// For `"section_cutaway"`: `"diagonal"` (default 3D Dollhouse wall+roof cutaway) | `"y"` (side longitudinal) | `"x"` (transverse profile) | `"z"` (horizontal floor-plan).
+    cut_axis: Option<String>,
+    /// For `"section_cutaway"`: custom cutting plane normal `[nx, ny, nz]`.
+    cut_normal: Option<Vec<f64>>,
+    /// For `"section_cutaway"`: signed cutting plane offset in metres (auto-centered if omitted).
+    cut_offset_m: Option<f64>,
+    /// For `"section_cutaway"`: `true` (default) slices ONLY outer shells/roofs/glass keeping interior parts whole; `false` slices ALL parts on the plane.
+    cut_shells_only: Option<bool>,
+    /// Optional exact `clearance(part_a, part_b)` checks to evaluate simultaneously.
+    clearance_pairs: Option<Vec<ClearancePairArg>>,
+    /// Set `true` (recommended!) to automatically run multimodal VLM visual inspection on the rendered HD probe image (auto-delegates to a connected Vision model in the Vault if the active model is text-only like DeepSeek!).
+    auto_vlm_critique: Option<bool>,
+    /// Optional specific visual question for the VLM inspector (e.g. `"Check metro interior seats, grab poles, straps, and ceiling LCD alignment"`).
+    critique_question: Option<String>,
+) -> laravel::Result<Value> {
+    ctx.progress(format!("Rendering 3D Spatial Probe (`{}`) on Bob-GPU...", mode));
+    let (_, script) = agent
+        .state
+        .store
+        .get_space_script_and_cartridge(agent.space_id)
+        .map_err(|e| laravel::abort_with(404, e))?;
+    let to_vec3 = |opt: Option<Vec<f64>>| -> Option<[f64; 3]> {
+        opt.and_then(|v| (v.len() >= 3).then(|| [v[0], v[1], v[2]]))
+    };
+    let req = crate::spatial_probe::SpatialProbeRequest {
+        mode,
+        quality_tier: quality_tier.unwrap_or_else(|| "hd".into()),
+        target_parts: target_parts.unwrap_or_default(),
+        hide_parts: hide_parts.unwrap_or_default(),
+        solo_parts: solo_parts.unwrap_or_default(),
+        camera_at: to_vec3(camera_at),
+        camera_look: to_vec3(camera_look),
+        fov_deg,
+        azimuth_deg,
+        elevation_deg,
+        distance_scale,
+        panorama_4way,
+        cut_axis,
+        cut_normal: to_vec3(cut_normal),
+        cut_offset_m,
+        cut_shells_only,
+        clearance_pairs: clearance_pairs
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| crate::spatial_probe::ClearancePairQuery {
+                part_a: c.part_a,
+                part_b: c.part_b,
+            })
+            .collect(),
+        label: None,
+        critique_question,
+        auto_vlm_critique,
+    };
+    crate::spatial_probe::execute_spatial_probe_render(
+        &agent.state.workspace_root,
+        &agent.state.vendor_bob_dir,
+        &agent.state.artifacts_dir,
+        &agent.state.store,
+        agent.space_id,
+        &script,
+        &req,
+        Some(&agent.auth),
+        Some(agent.binding.model_id.as_str()),
+    )
+    .await
+    .map_err(|e| laravel::abort_with(422, e))
+}
+
 /// Execute an ES2024 `async/await` JavaScript Programmatic Tool Calling (PTC) program inside an isolated zero-FS/zero-net `node:vm` sandbox!
 /// Inside JS, you can loop, branch, `try/catch`, and call `await bob.spec(topic)`, `await bob.eval(script, {preview, commit})`,
 /// `await bob.variants(script, ["a=1","a=2"])`, `await bob.renderContactSheet(script)`, `await bob.renderAnimation(script, {frames,fps,spp,format})`,
@@ -1949,7 +2135,7 @@ async fn execute_ptc_js(
     /// Async JavaScript body (e.g. `const res = await bob.eval(...); return { phi: res.phi_total };`).
     js_code: String,
 ) -> laravel::Result<Value> {
-    ctx.progress("Running sandboxed ES2024 JavaScript PTC program...");
+    ctx.progress("Running in-process TypeScript/ES2024 PTC sandbox...");
     let host = PtcJsHostContext {
         space_id: agent.space_id,
         cartridge_id: &agent.cartridge_id,
@@ -1960,9 +2146,17 @@ async fn execute_ptc_js(
         vendor_bob_dir: &agent.state.vendor_bob_dir,
         artifacts_dir: &agent.state.artifacts_dir,
     };
-    let rep = run_ptc_javascript_sandbox(&host, &js_code)
-        .await
-        .map_err(|e| laravel::abort_with(422, e))?;
+    let rep = crate::workspace_sandbox::run_ptc_via_embedded_boa(
+        &host,
+        &js_code,
+        25_000,
+        &agent.state.workspace_root,
+        agent.state.store.clone(),
+        agent.state.registry.clone(),
+        agent.state.deferred_tools.clone(),
+        agent.state.arena.clone(),
+    )
+    .await;
 
     if rep.scene_mutated {
         let (_, cur_s) = agent
@@ -1992,6 +2186,550 @@ async fn execute_ptc_js(
     }
 
     Ok(serde_json::to_value(rep).unwrap_or_else(|_| json!({ "ok": false })))
+}
+
+// =================================================================================================
+// Zero-Shell Scoped Project Workspace VFS & Embedded TypeScript / `math3d` Computation Tools
+// =================================================================================================
+
+/// List all files in the current project's isolated workspace (`storage/workspaces/space_{id}/`, e.g. `scene.pipe`, `parts/*.pipe`, `scripts/*.ts`, `data/*.json`) plus read-only `@artifacts/*`, `@downloads/*`, and `@uploads/*`.
+#[ai::tool]
+async fn ws_list_files(
+    agent: &DirectorBunnyAgent,
+    /// Optional relative directory path inside the project workspace (omit or `""` for full project listing).
+    subpath: Option<String>,
+) -> laravel::Result<Value> {
+    crate::workspace_sandbox::ws_list_files(
+        &agent.state.workspace_root,
+        &agent.state.artifacts_dir,
+        &agent.state.store,
+        agent.space_id,
+        subpath.as_deref(),
+        true,
+    )
+    .map_err(|e| laravel::abort_with(422, e))
+}
+
+/// Read a UTF-8 text/code file from the project workspace (`"scene.pipe"`, `"parts/arm.pipe"`, `"scripts/ik.ts"`, `"data/joints.json"`, or `"@downloads/spec.txt"`) by line range.
+#[ai::tool]
+async fn ws_read_file(
+    agent: &DirectorBunnyAgent,
+    /// Relative path in project workspace (or `@downloads/...`).
+    path: String,
+    /// 1-indexed start line (default `1`).
+    start_line: Option<usize>,
+    /// 1-indexed inclusive end line (default `start_line + 499`).
+    end_line: Option<usize>,
+) -> laravel::Result<Value> {
+    crate::workspace_sandbox::ws_read_file(
+        &agent.state.workspace_root,
+        &agent.state.artifacts_dir,
+        &agent.state.store,
+        agent.space_id,
+        &path,
+        start_line,
+        end_line,
+    )
+    .map_err(|e| laravel::abort_with(422, e))
+}
+
+/// Create or overwrite a file in the project workspace (`storage/workspaces/space_{id}/`), such as modular `parts/*.pipe`, `scripts/*.ts`, `data/*.json`, `.rt`, `.antt`, or `.blood` files.
+#[ai::tool]
+async fn ws_write_file(
+    agent: &DirectorBunnyAgent,
+    /// Relative path inside the project workspace (e.g. `"parts/arm_links.pipe"`, `"scripts/solve_arm.ts"`, `"data/params.json"`).
+    path: String,
+    /// Full UTF-8 text content to write.
+    content: String,
+    /// Whether to overwrite if the file already exists (default `true`).
+    overwrite: Option<bool>,
+) -> laravel::Result<Value> {
+    crate::workspace_sandbox::ws_write_file(
+        &agent.state.workspace_root,
+        &agent.state.artifacts_dir,
+        agent.space_id,
+        &path,
+        &content,
+        overwrite.unwrap_or(true),
+    )
+    .map_err(|e| laravel::abort_with(422, e))
+}
+
+/// Apply surgical multi-hunk text replacements (`old_text` -> `new_text`) to an existing workspace file without rewriting the whole file!
+#[ai::tool]
+async fn ws_edit_file(
+    agent: &DirectorBunnyAgent,
+    /// Relative path of the existing file in the project workspace (e.g. `"scene.pipe"` or `"parts/base.pipe"`).
+    path: String,
+    /// Ordered list of `{ old_text, new_text, replace_all }` replacements to apply atomically.
+    edits: Vec<WorkspaceEditHunk>,
+) -> laravel::Result<Value> {
+    crate::workspace_sandbox::ws_edit_file(
+        &agent.state.workspace_root,
+        &agent.state.artifacts_dir,
+        &agent.state.store,
+        agent.space_id,
+        &path,
+        &edits,
+    )
+    .map_err(|e| laravel::abort_with(422, e))
+}
+
+/// Analyze any 3D mesh, tabular dataset, JSON, or code file in native Rust (`@artifacts/space_{id}_live.glb`, `.stl`, `.obj`, `.csv`, `.json`, `.pipe`, `.png`) — returning exact 3D AABB dimensions, triangle/vertex counts, STL watertight manifold status & volume, or numeric column statistics!
+#[ai::tool]
+async fn ws_analyze_file(
+    agent: &DirectorBunnyAgent,
+    /// Relative workspace path or mount path (e.g. `"@artifacts/space_1_live.glb"`, `"@downloads/ref.stl"`, `"data/joints.csv"`, `"scene.pipe"`).
+    path: String,
+) -> laravel::Result<Value> {
+    crate::workspace_sandbox::ws_analyze_file(
+        &agent.state.workspace_root,
+        &agent.state.artifacts_dir,
+        &agent.state.store,
+        agent.space_id,
+        &path,
+    )
+    .map_err(|e| laravel::abort_with(422, e))
+}
+
+/// Execute TypeScript or ES2024 JavaScript inside the zero-shell in-process `boa_engine` computation sandbox!
+/// Built-in globals available with zero imports needed:
+///   - `math3d`: `add`, `sub`, `scale`, `dot`, `cross`, `norm`, `normalize`, `dist`, `lerp`, `angleDeg`, `rotateAxisDeg`,
+///     `forwardKinematicsDH(joints)`, `solveIkCCD({ base, target, joints: [{axis, link_offset, min_deg, max_deg}], tol })`,
+///     `solveLinear(matrixA, vectorB)`, `involuteGear({ teeth, module_m, pressure_angle_deg, mate_teeth })`,
+///     `catmullRomSpline(points, samplesPerSeg)`, `checkBoxesClearance([{ name, min, max }, ...])`
+///   - `fs`: `readText(path)`, `writeText(path, str)`, `readJson(path)`, `writeJson(path, obj)`, `exists(path)`, `list()`, `analyze(path)`
+///   - `require("./module.ts")` or `import { ... } from "./module.ts"` across project workspace `.ts`/`.js`/`.json` files
+///   - `bob`: `spec(topic)`, `eval(script, { preview, commit })`, `commit(script)`, `variants(script, list)`, `exportMesh(script, fmt)`
+///   - `console.log(...)`, `assert(cond, msg)`, and `return { ... }`
+#[ai::tool]
+async fn ws_run_code(
+    agent: &DirectorBunnyAgent,
+    ctx: ToolContext,
+    /// Inline TypeScript or ES2024 JavaScript code to run (optional if `entry_file` is set).
+    code: Option<String>,
+    /// Workspace `.ts` or `.js` file path to execute (e.g. `"scripts/build_arm.ts"`; optional if `code` is set).
+    entry_file: Option<String>,
+    /// Execution timeout in milliseconds (`500..=60000`, default `25000`).
+    timeout_ms: Option<u64>,
+) -> laravel::Result<Value> {
+    ctx.progress("Executing TypeScript/ES2024 + native Rust math3d computation in sandbox...");
+    let rep = crate::workspace_sandbox::run_workspace_typescript_sandbox(
+        &agent.state.workspace_root,
+        &agent.state.vendor_bob_dir,
+        &agent.state.artifacts_dir,
+        agent.space_id,
+        &agent.cartridge_id,
+        agent.state.store.clone(),
+        agent.state.registry.clone(),
+        agent.state.deferred_tools.clone(),
+        agent.state.arena.clone(),
+        code.as_deref(),
+        entry_file.as_deref(),
+        timeout_ms.unwrap_or(25_000),
+    )
+    .await;
+
+    if rep.scene_mutated {
+        agent
+            .state
+            .event_bus
+            .emit(StudioSseEvent::SceneArtifactUpdated {
+                space_id: agent.space_id,
+                cartridge_id: agent.cartridge_id.clone(),
+                phi_total: 0.0,
+                watertight_ok: true,
+                compact_observation: "Updated via Workspace TypeScript/math3d Sandbox".into(),
+                glb_url: cache_busted_artifact_url(
+                    &agent.state.artifacts_dir,
+                    &format!("space_{}_live.glb", agent.space_id),
+                ),
+                preview_url: cache_busted_artifact_url(
+                    &agent.state.artifacts_dir,
+                    &format!("space_{}_preview.png", agent.space_id),
+                ),
+            });
+    }
+
+    Ok(serde_json::to_value(rep).unwrap_or_else(|_| json!({ "ok": false })))
+}
+
+/// Decompose a multi-part 3D assembly into standalone per-part `parts/<name>.pipe` + print-oriented millimetre `parts/<name>.stl` deliverables, classify `printable` vs `cots_hardware` vs `environment`, and generate `assembly_manifest.json`!
+#[ai::tool]
+async fn decompose_assembly_parts(
+    agent: &DirectorBunnyAgent,
+    ctx: ToolContext,
+    /// If `true` (default), extracts only custom 3D-printable structural parts (`printable`), skipping bought COTS hardware and workbench tables.
+    only_printable: Option<bool>,
+    /// Optional explicit list of part names to extract (omit to extract all matching parts).
+    filter_parts: Option<Vec<String>>,
+) -> laravel::Result<Value> {
+    ctx.progress("Decomposing 3D assembly into standalone per-part .pipe & oriented .stl deliverables...");
+    let (_, script) = agent
+        .state
+        .store
+        .get_space_script_and_cartridge(agent.space_id)
+        .map_err(|e| laravel::abort_with(404, e))?;
+    crate::assembly_print::decompose_project_parts(
+        &agent.state.workspace_root,
+        &agent.state.vendor_bob_dir,
+        agent.space_id,
+        &script,
+        only_printable.unwrap_or(true),
+        filter_parts.as_deref(),
+    )
+    .await
+    .map_err(|e| laravel::abort_with(422, e))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Schema)]
+pub struct ExplodePartOverride {
+    /// Exact part variable name in `scene.pipe` (e.g. `"j1_bull_gear"`).
+    pub part_name: String,
+    /// Optional subsystem group label (e.g. `"01 · J1 底座回转总成"`).
+    pub subsystem: Option<String>,
+    /// Optional manufacturing role: `"printable"` | `"cots_hardware"` | `"environment"`.
+    pub role: Option<String>,
+    /// Optional disassembly direction `[dx, dy, dz]` in Bob Z-up coordinates.
+    pub explode_dir: Option<Vec<f64>>,
+    /// Optional explosion travel distance in metres at 100% slider (`0.02..0.60`).
+    pub explode_distance_m: Option<f64>,
+    /// Optional staged disassembly order (`0` = anchored base, `1` = core sub-assemblies, `2` = actuators/gears, `3` = outer bolts/covers).
+    pub explode_stage: Option<u8>,
+}
+
+/// Configure real-time 3D Exploded View disassembly axes/stages, BOM manufacturing roles, or switch the active decoupled Canvas Target (`"scene.pipe"` vs `"parts/<part>.pipe"`).
+#[ai::tool]
+async fn configure_exploded_view(
+    agent: &DirectorBunnyAgent,
+    /// Optional target `.pipe` path to focus in the decoupled 3D Canvas (`"scene.pipe"` or `"parts/<name>.pipe"`).
+    active_target: Option<String>,
+    /// Optional default explosion scale (`0.0` = assembled, `1.0` = full exploded view).
+    default_explode_scale: Option<f64>,
+    /// Optional per-part explosion vector, stage, subsystem, or `printable`/`cots_hardware`/`environment` role overrides.
+    overrides: Option<Vec<ExplodePartOverride>>,
+) -> laravel::Result<Value> {
+    let (_, script) = agent
+        .state
+        .store
+        .get_space_script_and_cartridge(agent.space_id)
+        .map_err(|e| laravel::abort_with(404, e))?;
+    let c3d = Cartridge3dStudio::new(&agent.state.vendor_bob_dir);
+    let (parts, _) = c3d
+        .inspect_parts_and_visibility(&script)
+        .await
+        .map_err(|e| laravel::abort_with(422, e))?;
+    let mut manifest = crate::assembly_print::synthesize_assembly_manifest(
+        &agent.state.workspace_root,
+        agent.space_id,
+        &script,
+        &parts,
+    );
+
+    if let Some(t) = active_target.filter(|s| !s.trim().is_empty()) {
+        manifest.active_target = t;
+    }
+    if let Some(sc) = default_explode_scale {
+        manifest.default_explode_scale = sc.clamp(0.0, 2.0);
+    }
+    if let Some(ovr_list) = overrides {
+        for ov in ovr_list {
+            if let Some(entry) = manifest.parts.iter_mut().find(|p| p.name == ov.part_name) {
+                if let Some(sub) = ov.subsystem.filter(|s| !s.trim().is_empty()) {
+                    entry.subsystem = sub;
+                }
+                if let Some(r_str) = ov.role.as_deref() {
+                    entry.role = match r_str.trim().to_ascii_lowercase().as_str() {
+                        "cots" | "cots_hardware" | "hardware" => {
+                            crate::assembly_print::ManufacturingPartRole::CotsHardware
+                        }
+                        "env" | "environment" => {
+                            crate::assembly_print::ManufacturingPartRole::Environment
+                        }
+                        _ => crate::assembly_print::ManufacturingPartRole::Printable,
+                    };
+                }
+                if let Some(d) = ov.explode_dir.filter(|v| v.len() >= 3) {
+                    let norm = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                    if norm > 1e-6 {
+                        entry.explode_dir = [d[0] / norm, d[1] / norm, d[2] / norm];
+                    }
+                }
+                if let Some(dist) = ov.explode_distance_m {
+                    entry.explode_distance_m = dist.clamp(0.0, 1.0);
+                }
+                if let Some(st) = ov.explode_stage {
+                    entry.explode_stage = st.min(3);
+                }
+            }
+        }
+    }
+
+    let ws_dir =
+        crate::workspace_sandbox::space_workspace_dir(&agent.state.workspace_root, agent.space_id);
+    let pretty = serde_json::to_string_pretty(&manifest).unwrap_or_else(|_| "{}".into());
+    std::fs::write(ws_dir.join("assembly_manifest.json"), pretty)
+        .map_err(|e| laravel::abort_with(500, e.to_string()))?;
+
+    agent
+        .state
+        .event_bus
+        .emit(StudioSseEvent::SceneArtifactUpdated {
+            space_id: agent.space_id,
+            cartridge_id: agent.cartridge_id.clone(),
+            phi_total: 0.0,
+            watertight_ok: true,
+            compact_observation: "Updated assembly manifest & real-time exploded view vectors".into(),
+            glb_url: cache_busted_artifact_url(
+                &agent.state.artifacts_dir,
+                &format!("space_{}_live.glb", agent.space_id),
+            ),
+            preview_url: cache_busted_artifact_url(
+                &agent.state.artifacts_dir,
+                &format!("space_{}_preview.png", agent.space_id),
+            ),
+        });
+
+    Ok(json!({ "ok": true, "manifest": manifest }))
+}
+
+/// Run a full 3D-Printing DFAM Engineering Audit (watertightness, wall thickness vs nozzle, overhangs, mating clearances), auto-orient all printable parts flat onto `Z=0`, pack them onto 1..K **Bambu Lab P2S (`256×256×256 mm`)** build plates, and export a ready-to-slice multi-plate `.3mf` bundle (`plates/bambu_p2s_plates.3mf`)!
+#[ai::tool]
+async fn layout_and_audit_3d_print(
+    agent: &DirectorBunnyAgent,
+    ctx: ToolContext,
+    /// Target printer preset (`"P2S"` default = 256×256×256mm 0.4mm hardened steel, `"P1S"`, `"X1C"`, `"A1"`, `"A1_MINI"`, `"H2D"`).
+    printer_model: Option<String>,
+    /// Nozzle diameter in mm (default `0.4`).
+    nozzle_mm: Option<f64>,
+    /// Layer height in mm (default `0.20`).
+    layer_height_mm: Option<f64>,
+    /// Perimeter wall loops (`3` or `4` recommended for structural robotic links & gears).
+    wall_loops: Option<u32>,
+    /// Sparse infill density percentage (`0..100`, default `25`).
+    infill_density_pct: Option<u32>,
+    /// Infill pattern: `"gyroid"` (default, isotropic shear strength), `"cubic"`, `"adaptivecubic"`, `"grid"`, `"honeycomb"`.
+    infill_pattern: Option<String>,
+    /// Enable external slicer support structures for overhangs > threshold (default `true`).
+    enable_support: Option<bool>,
+    /// Support type delegated to Bambu Studio / OrcaSlicer: `"tree"` (default) or `"normal"`.
+    support_type: Option<String>,
+    /// Support style: `"organic"` (default), `"default"`, `"snug"`, `"grid"`.
+    support_style: Option<String>,
+    /// Group parts onto separate plates by filament color/type to eliminate multi-color AMS purge waste (default `true`).
+    group_plates_by_filament: Option<bool>,
+    /// Optional explicit subset of part names to place on build plates (omit for all `printable` parts).
+    selected_parts: Option<Vec<String>>,
+) -> laravel::Result<Value> {
+    ctx.progress("Running DFAM printability audit, auto-orienting parts & packing Bambu P2S 256×256mm build plates (.3mf)...");
+    let (_, script) = agent
+        .state
+        .store
+        .get_space_script_and_cartridge(agent.space_id)
+        .map_err(|e| laravel::abort_with(404, e))?;
+
+    let model = printer_model.unwrap_or_else(|| "P2S".into());
+    let (bx, by, bz) = match model.trim().to_ascii_uppercase().as_str() {
+        "A1_MINI" | "A1MINI" => (180.0, 180.0, 180.0),
+        "H2D" => (350.0, 320.0, 325.0),
+        _ => (256.0, 256.0, 256.0),
+    };
+    let cfg = crate::assembly_print::SlicingProcessConfig {
+        printer_model: model,
+        bed_x_mm: bx,
+        bed_y_mm: by,
+        bed_z_mm: bz,
+        nozzle_mm: nozzle_mm.unwrap_or(0.4),
+        layer_height_mm: layer_height_mm.unwrap_or(0.20),
+        wall_loops: wall_loops.unwrap_or(3),
+        infill_density_pct: infill_density_pct.unwrap_or(25),
+        infill_pattern: infill_pattern.unwrap_or_else(|| "gyroid".into()),
+        enable_support: enable_support.unwrap_or(true),
+        support_type: support_type.unwrap_or_else(|| "tree".into()),
+        support_style: support_style.unwrap_or_else(|| "organic".into()),
+        group_plates_by_filament: group_plates_by_filament.unwrap_or(true),
+        selected_parts: selected_parts.unwrap_or_default(),
+        ..Default::default()
+    };
+
+    let rep = crate::assembly_print::layout_and_audit_print_plates(
+        &agent.state.workspace_root,
+        &agent.state.artifacts_dir,
+        &agent.state.vendor_bob_dir,
+        agent.space_id,
+        &script,
+        &cfg,
+    )
+    .await
+    .map_err(|e| laravel::abort_with(422, e))?;
+
+    Ok(serde_json::to_value(rep).unwrap_or_else(|_| json!({ "ok": false })))
+}
+
+/// Invoke the local **Bambu Studio** or **OrcaSlicer** headless CLI engine on `plates/bambu_p2s_plates.3mf` to compute professional Tree/Normal support structures, sparse infill toolpaths, and export print-ready `plates/bambu_p2s_sliced.gcode.3mf`!
+#[ai::tool]
+async fn slice_3d_print_plates(
+    agent: &DirectorBunnyAgent,
+    ctx: ToolContext,
+    /// Layer height in mm (default `0.20`).
+    layer_height_mm: Option<f64>,
+    /// Perimeter wall loops (default `3`).
+    wall_loops: Option<u32>,
+    /// Sparse infill density percentage (`0..100`, default `25`).
+    infill_density_pct: Option<u32>,
+    /// Infill pattern (`"gyroid"` default, `"cubic"`, `"grid"`, `"honeycomb"`).
+    infill_pattern: Option<String>,
+    /// Enable support generation in Bambu Studio / OrcaSlicer (default `true`).
+    enable_support: Option<bool>,
+    /// Support type: `"tree"` (default) or `"normal"`.
+    support_type: Option<String>,
+    /// Support style: `"organic"` (default), `"default"`, `"snug"`.
+    support_style: Option<String>,
+    /// Overhang threshold angle in degrees (default `30`).
+    support_threshold_deg: Option<u32>,
+    /// Optional custom path to `bambu-studio` or `orca-slicer` executable.
+    custom_slicer_path: Option<String>,
+) -> laravel::Result<Value> {
+    ctx.progress("Invoking Bambu Studio / OrcaSlicer CLI for professional support & G-code toolpath generation...");
+    let cfg = crate::assembly_print::SlicingProcessConfig {
+        layer_height_mm: layer_height_mm.unwrap_or(0.20),
+        wall_loops: wall_loops.unwrap_or(3),
+        infill_density_pct: infill_density_pct.unwrap_or(25),
+        infill_pattern: infill_pattern.unwrap_or_else(|| "gyroid".into()),
+        enable_support: enable_support.unwrap_or(true),
+        support_type: support_type.unwrap_or_else(|| "tree".into()),
+        support_style: support_style.unwrap_or_else(|| "organic".into()),
+        support_threshold_deg: support_threshold_deg.unwrap_or(30),
+        ..Default::default()
+    };
+    let saved_cli = custom_slicer_path.or_else(|| {
+        agent
+            .state
+            .store
+            .list_printer_connections()
+            .ok()
+            .and_then(|v| v.into_iter().find_map(|p| p.slicer_cli_path))
+    });
+    crate::assembly_print::run_external_slicer_cli(
+        &agent.state.workspace_root,
+        &agent.state.artifacts_dir,
+        agent.space_id,
+        &cfg,
+        saved_cli.as_deref(),
+    )
+    .await
+    .map_err(|e| laravel::abort_with(422, e))
+}
+
+/// Query or control a connected **Bambu Lab P2S** (or P1S/X1C/A1/H2D) 3D printer over LAN:
+/// `action = "list"` (list saved printers & detected slicers), `"discover"` (UDP SSDP LAN scan),
+/// `"status"` (live MQTT `:8883` temperatures, print `%`, layer progress & AMS 4-slot filaments),
+/// `"light_on"`, `"light_off"`, `"pause"`, `"resume"`, `"speed_silent"`, `"speed_standard"`, `"speed_sport"`.
+#[ai::tool]
+async fn query_or_control_3d_printer(
+    agent: &DirectorBunnyAgent,
+    ctx: ToolContext,
+    /// Action: `"status"` | `"list"` | `"discover"` | `"light_on"` | `"light_off"` | `"pause"` | `"resume"` | `"speed_silent"` | `"speed_standard"` | `"speed_sport"`.
+    action: String,
+    /// Optional target `printer_id` (omit to use the default connected Bambu Lab printer).
+    printer_id: Option<String>,
+) -> laravel::Result<Value> {
+    let act = action.trim().to_ascii_lowercase();
+    match act.as_str() {
+        "list" => {
+            let printers = agent
+                .state
+                .store
+                .list_printer_connections()
+                .unwrap_or_default();
+            let cli = printers.iter().find_map(|p| p.slicer_cli_path.as_deref());
+            let slicers = crate::assembly_print::discover_local_slicer_engines(cli);
+            Ok(json!({ "ok": true, "printers": printers, "slicers": slicers }))
+        }
+        "discover" => {
+            ctx.progress("Scanning local subnet via SSDP for Bambu Lab 3D printers...");
+            let found = crate::bambu_printer::discover_bambu_printers_lan(1_600).await;
+            Ok(json!({ "ok": true, "discovered": found }))
+        }
+        "status" => {
+            ctx.progress("Querying live Bambu Lab printer telemetry & AMS slots over LAN MQTT/TLS (:8883)...");
+            let conn = agent
+                .state
+                .store
+                .decrypt_printer_connection(printer_id.as_deref())
+                .map_err(|e| laravel::abort_with(500, e))?
+                .ok_or_else(|| {
+                    laravel::abort_with(
+                        422,
+                        "尚未配置拓竹 3D 打印机连接。请用户在右侧「3D 打印 · 拓竹 P2S」面板填入打印机局域网 IP、序列号与 8 位局域网访问码。",
+                    )
+                })?;
+            let tel = crate::bambu_printer::query_bambu_printer_status(&conn)
+                .await
+                .map_err(|e| laravel::abort_with(422, e))?;
+            Ok(json!({ "ok": true, "telemetry": tel }))
+        }
+        other => {
+            ctx.progress(format!("Sending `{other}` command to Bambu Lab printer over LAN MQTT/TLS..."));
+            let conn = agent
+                .state
+                .store
+                .decrypt_printer_connection(printer_id.as_deref())
+                .map_err(|e| laravel::abort_with(500, e))?
+                .ok_or_else(|| laravel::abort_with(422, "尚未配置拓竹 3D 打印机连接"))?;
+            crate::bambu_printer::send_bambu_control_command(&conn, other)
+                .await
+                .map_err(|e| laravel::abort_with(422, e))
+        }
+    }
+}
+
+/// Upload a sliced `.gcode.3mf` (or `.3mf`) to the user's **Bambu Lab P2S** over Implicit FTPS (`:990`) and start printing the specified plate via MQTT (`:8883` `project_file`)!
+/// Always pauses for explicit Human-in-the-Loop physical bed clearance confirmation before heating the nozzle!
+#[ai::tool(approve)]
+async fn dispatch_bambu_print_job(
+    agent: &DirectorBunnyAgent,
+    /// Workspace path to upload & print (e.g. `"plates/bambu_p2s_sliced.gcode.3mf"`).
+    workspace_file_path: String,
+    /// 1-indexed build plate number to print (`1`, `2`, ..., default `1`).
+    plate_index: Option<usize>,
+    /// Set `true` (default) to start heating & printing immediately; set `false` to upload to printer SD card only.
+    start_print: Option<bool>,
+    /// Enable eddy-current automatic bed leveling before print (default `true`).
+    bed_leveling: Option<bool>,
+    /// Enable AMS / AMS 2 Pro filament feeding (default `true`).
+    use_ams: Option<bool>,
+    /// Optional 0-indexed AMS slot mapping (e.g. `[0]` for Slot 1, `[1]` for Slot 2).
+    ams_mapping: Option<Vec<i32>>,
+    /// Optional target `printer_id` (omit to use default connected Bambu Lab P2S).
+    printer_id: Option<String>,
+) -> laravel::Result<Value> {
+    let conn = agent
+        .state
+        .store
+        .decrypt_printer_connection(printer_id.as_deref())
+        .map_err(|e| laravel::abort_with(500, e))?
+        .ok_or_else(|| laravel::abort_with(422, "尚未配置拓竹 3D 打印机连接"))?;
+    let opts = crate::bambu_printer::BambuPrintDispatchOptions {
+        workspace_file_path,
+        plate_index: plate_index.unwrap_or(1),
+        start_print: start_print.unwrap_or(true),
+        bed_leveling: bed_leveling.unwrap_or(true),
+        vibration_cali: true,
+        flow_cali: false,
+        timelapse: false,
+        use_ams: use_ams.unwrap_or(true),
+        ams_mapping: ams_mapping.unwrap_or_else(|| vec![0]),
+    };
+    crate::bambu_printer::upload_and_dispatch_bambu_print(
+        &agent.state.workspace_root,
+        &agent.state.artifacts_dir,
+        agent.space_id,
+        &conn,
+        &opts,
+    )
+    .await
+    .map_err(|e| laravel::abort_with(422, e))
 }
 
 /// Execute a structured JSON `PtcStepOp` batch in one turn.
@@ -2099,6 +2837,7 @@ async fn spawn_background_bunny_task(
         id: task_id.clone(),
         space_id: agent.space_id,
         conversation_id: Some(agent.conversation_id.clone()),
+        parent_run_id: Some(agent.run_id.clone()),
         role: role.clone(),
         subtask_kind: subtask_kind.clone(),
         status: initial_status.into(),
@@ -2108,6 +2847,8 @@ async fn spawn_background_bunny_task(
         verifier_score: None,
         certificate_hash: None,
         report_excerpt: None,
+        full_report_text: String::new(),
+        tool_steps: json!([]),
         updated_at: "now".into(),
     };
     let (resolved_auth, resolved_sub_bind) = resolve_subagent_target(
@@ -2209,6 +2950,7 @@ async fn spawn_background_bunny_task(
                 rec.verifier_score = gate.as_ref().map(|g| g.quality_score);
                 rec.certificate_hash = gate.as_ref().map(|g| g.certificate_hash.clone());
                 rec.report_excerpt = Some(txt.chars().take(240).collect());
+                rec.full_report_text = txt;
             }
             Err(e) => {
                 rec.status = "failed".into();
@@ -2512,9 +3254,151 @@ async fn subagent_run_js_ptc(
         vendor_bob_dir: &agent.state.vendor_bob_dir,
         artifacts_dir: &agent.state.artifacts_dir,
     };
-    let rep = run_ptc_javascript_sandbox(&host, &js_code)
-        .await
-        .map_err(|e| laravel::abort_with(422, e))?;
+    let rep = crate::workspace_sandbox::run_ptc_via_embedded_boa(
+        &host,
+        &js_code,
+        25_000,
+        &agent.state.workspace_root,
+        agent.state.store.clone(),
+        agent.state.registry.clone(),
+        agent.state.deferred_tools.clone(),
+        agent.state.arena.clone(),
+    )
+    .await;
+    if rep.scene_mutated {
+        agent.mutated_flag.store(true, Ordering::Relaxed);
+    }
+    Ok(serde_json::to_value(rep).unwrap_or_else(|_| json!({ "ok": false })))
+}
+
+/// List files in the project's isolated workspace (`parts/*.pipe`, `scripts/*.ts`, `data/*.json`, `@artifacts/*`, `@downloads/*`).
+#[ai::tool]
+async fn subagent_ws_list_files(
+    agent: &AutonomousSubagentWorker,
+    /// Optional relative directory path inside the project workspace.
+    subpath: Option<String>,
+) -> laravel::Result<Value> {
+    crate::workspace_sandbox::ws_list_files(
+        &agent.state.workspace_root,
+        &agent.state.artifacts_dir,
+        &agent.state.store,
+        agent.space_id,
+        subpath.as_deref(),
+        true,
+    )
+    .map_err(|e| laravel::abort_with(422, e))
+}
+
+/// Read a UTF-8 text/code file from the project workspace (`"scene.pipe"`, `"parts/..."`, `"scripts/..."`, `"data/..."`).
+#[ai::tool]
+async fn subagent_ws_read_file(
+    agent: &AutonomousSubagentWorker,
+    /// Relative path in project workspace.
+    path: String,
+    /// 1-indexed start line.
+    start_line: Option<usize>,
+    /// 1-indexed inclusive end line.
+    end_line: Option<usize>,
+) -> laravel::Result<Value> {
+    crate::workspace_sandbox::ws_read_file(
+        &agent.state.workspace_root,
+        &agent.state.artifacts_dir,
+        &agent.state.store,
+        agent.space_id,
+        &path,
+        start_line,
+        end_line,
+    )
+    .map_err(|e| laravel::abort_with(422, e))
+}
+
+/// Write a modular file in the project workspace (e.g. `"parts/arm_subsystem.pipe"`, `"scripts/calc_joints.ts"`, `"data/coords.json"`).
+#[ai::tool]
+async fn subagent_ws_write_file(
+    agent: &AutonomousSubagentWorker,
+    /// Relative path inside the project workspace.
+    path: String,
+    /// Full UTF-8 text content.
+    content: String,
+) -> laravel::Result<Value> {
+    if agent.read_only {
+        return Err(laravel::abort_with(403, "Read-only subagent cannot write files"));
+    }
+    crate::workspace_sandbox::ws_write_file(
+        &agent.state.workspace_root,
+        &agent.state.artifacts_dir,
+        agent.space_id,
+        &path,
+        &content,
+        true,
+    )
+    .map_err(|e| laravel::abort_with(422, e))
+}
+
+/// Apply surgical `old_text` -> `new_text` edits to an existing project workspace file.
+#[ai::tool]
+async fn subagent_ws_edit_file(
+    agent: &AutonomousSubagentWorker,
+    /// Relative file path in the project workspace.
+    path: String,
+    /// List of `{ old_text, new_text, replace_all }` edits.
+    edits: Vec<WorkspaceEditHunk>,
+) -> laravel::Result<Value> {
+    if agent.read_only {
+        return Err(laravel::abort_with(403, "Read-only subagent cannot edit files"));
+    }
+    crate::workspace_sandbox::ws_edit_file(
+        &agent.state.workspace_root,
+        &agent.state.artifacts_dir,
+        &agent.state.store,
+        agent.space_id,
+        &path,
+        &edits,
+    )
+    .map_err(|e| laravel::abort_with(422, e))
+}
+
+/// Analyze any `.glb`, `.stl`, `.obj`, `.csv`, `.json`, or `.pipe` file in native Rust (`@artifacts/space_{id}_live.glb`, etc.).
+#[ai::tool]
+async fn subagent_ws_analyze_file(
+    agent: &AutonomousSubagentWorker,
+    /// Relative workspace or `@artifacts/...` / `@downloads/...` path.
+    path: String,
+) -> laravel::Result<Value> {
+    crate::workspace_sandbox::ws_analyze_file(
+        &agent.state.workspace_root,
+        &agent.state.artifacts_dir,
+        &agent.state.store,
+        agent.space_id,
+        &path,
+    )
+    .map_err(|e| laravel::abort_with(422, e))
+}
+
+/// Run TypeScript or ES2024 JavaScript in the zero-shell `boa_engine` sandbox with `math3d` (`solveIkCCD`, `forwardKinematicsDH`, `involuteGear`, `catmullRomSpline`, `checkBoxesClearance`, `solveLinear`), `fs`, `require`, and `bob`!
+#[ai::tool]
+async fn subagent_ws_run_code(
+    agent: &AutonomousSubagentWorker,
+    /// Inline TypeScript or JavaScript code to run (optional if `entry_file` is provided).
+    code: Option<String>,
+    /// Workspace `.ts`/`.js` script path to run (optional if `code` is provided).
+    entry_file: Option<String>,
+) -> laravel::Result<Value> {
+    let rep = crate::workspace_sandbox::run_workspace_typescript_sandbox(
+        &agent.state.workspace_root,
+        &agent.state.vendor_bob_dir,
+        &agent.state.artifacts_dir,
+        agent.space_id,
+        &agent.cartridge_id,
+        agent.state.store.clone(),
+        agent.state.registry.clone(),
+        agent.state.deferred_tools.clone(),
+        agent.state.arena.clone(),
+        code.as_deref(),
+        entry_file.as_deref(),
+        25_000,
+    )
+    .await;
     if rep.scene_mutated {
         agent.mutated_flag.store(true, Ordering::Relaxed);
     }
@@ -2721,6 +3605,109 @@ async fn subagent_preview_filmstrip(
     }))
 }
 
+/// Non-destructively scan 360° occlusion, interior hidden cavities, enclosing shells, and exact Bob `clearance(a, b)` measurements (`subagent_diagnose_3d_spatial`).
+#[ai::tool]
+async fn subagent_diagnose_3d_spatial(
+    agent: &AutonomousSubagentWorker,
+    /// Optional exact triangle-mesh `clearance(part_a, part_b)` pairs to measure.
+    clearance_pairs: Option<Vec<ClearancePairArg>>,
+) -> laravel::Result<Value> {
+    let (_, script) = agent
+        .state
+        .store
+        .get_space_script_and_cartridge(agent.space_id)
+        .map_err(|e| laravel::abort_with(404, e))?;
+    let req = crate::spatial_probe::SpatialDiagnoseRequest {
+        clearance_pairs: clearance_pairs
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| crate::spatial_probe::ClearancePairQuery {
+                part_a: c.part_a,
+                part_b: c.part_b,
+            })
+            .collect(),
+        section_slices: Vec::new(),
+    };
+    crate::spatial_probe::diagnose_spatial_hierarchy_and_occlusion(
+        &agent.state.vendor_bob_dir,
+        &script,
+        &req,
+    )
+    .await
+    .map_err(|e| laravel::abort_with(422, e))
+}
+
+/// Non-destructively render high-resolution 3D probes (`"orbit_6view"`, `"interior_endoscope"`, `"section_cutaway"`, `"zoom_macro"`, `"xray_peel"`, `"hd_hero"`) with retinal pixel coverage and optional VLM critique (`subagent_spatial_probe_3d`).
+#[allow(clippy::too_many_arguments)]
+#[ai::tool]
+async fn subagent_spatial_probe_3d(
+    agent: &AutonomousSubagentWorker,
+    /// `"orbit_6view"` | `"interior_endoscope"` | `"section_cutaway"` | `"zoom_macro"` | `"xray_peel"` | `"hd_hero"`.
+    mode: String,
+    /// `"hd"` (default) | `"2k"` | `"4k"` | `"draft"`.
+    quality_tier: Option<String>,
+    /// Target parts to zoom into, step inside, or center cutaway on.
+    target_parts: Option<Vec<String>>,
+    /// Outer shells/obstacles to hide via `del("...")`.
+    hide_parts: Option<Vec<String>>,
+    /// Optional explicit camera eye `[x, y, z]` in metres.
+    camera_at: Option<Vec<f64>>,
+    /// Optional explicit camera look target `[x, y, z]` in metres.
+    camera_look: Option<Vec<f64>>,
+    /// For `"section_cutaway"`: `"diagonal"` | `"y"` | `"x"` | `"z"`.
+    cut_axis: Option<String>,
+    /// For `"section_cutaway"`: `true` (default Dollhouse shell cutaway) or `false` (true cross-section).
+    cut_shells_only: Option<bool>,
+    /// Run multimodal VLM visual inspection on the rendered HD probe image (`true` recommended).
+    auto_vlm_critique: Option<bool>,
+    /// Specific visual critique question.
+    critique_question: Option<String>,
+) -> laravel::Result<Value> {
+    let (_, script) = agent
+        .state
+        .store
+        .get_space_script_and_cartridge(agent.space_id)
+        .map_err(|e| laravel::abort_with(404, e))?;
+    let to_vec3 = |opt: Option<Vec<f64>>| -> Option<[f64; 3]> {
+        opt.and_then(|v| (v.len() >= 3).then(|| [v[0], v[1], v[2]]))
+    };
+    let req = crate::spatial_probe::SpatialProbeRequest {
+        mode,
+        quality_tier: quality_tier.unwrap_or_else(|| "hd".into()),
+        target_parts: target_parts.unwrap_or_default(),
+        hide_parts: hide_parts.unwrap_or_default(),
+        solo_parts: Vec::new(),
+        camera_at: to_vec3(camera_at),
+        camera_look: to_vec3(camera_look),
+        fov_deg: None,
+        azimuth_deg: None,
+        elevation_deg: None,
+        distance_scale: None,
+        panorama_4way: None,
+        cut_axis,
+        cut_normal: None,
+        cut_offset_m: None,
+        cut_shells_only,
+        clearance_pairs: Vec::new(),
+        label: None,
+        critique_question,
+        auto_vlm_critique,
+    };
+    crate::spatial_probe::execute_spatial_probe_render(
+        &agent.state.workspace_root,
+        &agent.state.vendor_bob_dir,
+        &agent.state.artifacts_dir,
+        &agent.state.store,
+        agent.space_id,
+        &script,
+        &req,
+        Some(&agent.auth),
+        Some(agent.binding.model_id.as_str()),
+    )
+    .await
+    .map_err(|e| laravel::abort_with(422, e))
+}
+
 #[ai::agent]
 impl Agent for AutonomousSubagentWorker {
     fn instructions(&self) -> String {
@@ -2737,7 +3724,7 @@ impl Agent for AutonomousSubagentWorker {
             "3D & Engineering Specialist Subagent: Consult `subagent_read_spec` if needed, prefix intermediate CSG cutters/blanks with `_`, keep distinct-material parts separate (never `+` across materials), verify `WT=ok` with zero Z-fighting, use static `render(frames=1, ...)` unless animation was requested (never add unrequested `rot(..., t)` spinning!), and commit via `subagent_commit_script` if asked to build/modify."
         };
         format!(
-            "You are OmniRattle Subagent `{}` (Role: `{}`, Assignment: `{}`).\n{}\nKeep internal thinking concise and decisive—call your tool directly without over-deliberating, finish in <= 4 steps, and return a compact high-signal summary.",
+            "You are OmniRattle Subagent `{}` (Role: `{}`, Assignment: `{}`).\n{}\nBob-Pipe Grammar Rule: `+` and `-` bind tighter than `|`, so ALWAYS wrap piped shapes in parens before `+` or `-` (`((a | bevel(...)) + b)`), and bevel cylinder rims along Z before rotating!\nUse `subagent_ws_run_code` (TypeScript/JS + native `math3d.solveIkCCD`, `forwardKinematicsDH`, `involuteGear`, `checkBoxesClearance`, `fs`) for exact math/coordinates, write modular deliverables to `parts/*.pipe` or `data/*.json` via `subagent_ws_write_file` when appropriate, avoid reloading the same spec twice, and return a compact high-signal summary.",
             self.subagent_id, self.role, self.title, specialty
         )
     }
@@ -2760,11 +3747,19 @@ impl Agent for AutonomousSubagentWorker {
         ai::tools![
             subagent_read_spec,
             subagent_load_skill,
+            subagent_ws_list_files,
+            subagent_ws_read_file,
+            subagent_ws_write_file,
+            subagent_ws_edit_file,
+            subagent_ws_analyze_file,
+            subagent_ws_run_code,
             subagent_web_search,
             subagent_docs_lookup,
             subagent_web_extract,
             subagent_download_file,
             subagent_inspect_media,
+            subagent_diagnose_3d_spatial,
+            subagent_spatial_probe_3d,
             subagent_rattle_prove_and_compile,
             subagent_inspect_geometry,
             subagent_preview_filmstrip,
@@ -2774,7 +3769,7 @@ impl Agent for AutonomousSubagentWorker {
     }
 
     fn stop_when(&self) -> Vec<Stop> {
-        vec![Stop::after_steps(8)]
+        vec![Stop::after_steps(18)]
     }
 }
 
@@ -2801,10 +3796,17 @@ async fn execute_subagent_turn_isolated(
         || role_lower.contains("audit");
     let mutated_flag = Arc::new(AtomicBool::new(false));
 
+    let _long_op_lease = state.event_bus.acquire_long_op_lease(&parent_run_id);
+    state.event_bus.touch_run_activity(
+        &parent_run_id,
+        Some(&format!("子智能体「{title}」已启动 ({})…", binding.model_id)),
+    );
+
     let mut task_rec = BunnyTaskRecord {
         id: subagent_id.clone(),
         space_id,
         conversation_id: Some(conversation_id.clone()),
+        parent_run_id: Some(parent_run_id.clone()),
         role: role.clone(),
         subtask_kind: title.clone(),
         status: "running".into(),
@@ -2814,6 +3816,8 @@ async fn execute_subagent_turn_isolated(
         verifier_score: None,
         certificate_hash: None,
         report_excerpt: Some(format!("正在启动子智能体「{title}」…")),
+        full_report_text: String::new(),
+        tool_steps: json!([]),
         updated_at: "now".into(),
     };
     let _ = state.store.upsert_bunny_task(&task_rec);
@@ -2882,65 +3886,144 @@ async fn execute_subagent_turn_isolated(
         )
     };
 
-    let worker = AutonomousSubagentWorker {
-        subagent_id: subagent_id.clone(),
-        role: role.clone(),
-        title: title.clone(),
-        read_only,
-        state: state.clone(),
-        space_id,
-        cartridge_id: cartridge_id.clone(),
-        binding: binding.clone(),
-        auth: auth.clone(),
-        tracker,
-        run_id: parent_run_id,
-        mutated_flag: mutated_flag.clone(),
-    };
-
-    let mut builder = worker.prompt(contextual_prompt);
-    if !prior_history.is_empty() {
-        builder = builder.messages(prior_history);
-    }
-
-    let mut stream = builder.stream();
     let mut step_traces: Vec<SubagentStepTrace> = Vec::new();
     let mut streamed_text = String::new();
     let mut final_resp = None;
     let mut err_msg: Option<String> = None;
 
-    while let Some(ev_item) = stream.next().await {
-        match ev_item {
-            Ok(Event::TextDelta { delta, .. }) => {
-                streamed_text.push_str(&delta);
-            }
-            Ok(Event::ToolCall(tc)) => {
-                step_traces.push(SubagentStepTrace {
-                    tool: tc.name.clone(),
-                    status: "running".into(),
-                    summary: String::new(),
-                });
-                task_rec.report_excerpt = Some(format!("执行工具 `{}`…", tc.name));
-                state.event_bus.emit(StudioSseEvent::SubagentTaskUpdated {
-                    space_id,
-                    task: serde_json::to_value(&task_rec).unwrap_or_default(),
-                });
-            }
-            Ok(Event::ToolResult { result, preliminary }) if !preliminary => {
-                let snip: String = result.output.as_text().chars().take(180).collect();
-                if let Some(last) = step_traces.iter_mut().rev().find(|s| s.status == "running") {
-                    last.status = if result.failed { "failed".into() } else { "completed".into() };
-                    last.summary = snip;
-                }
-            }
-            Ok(Event::Finished(resp)) => {
-                final_resp = Some(resp);
-            }
-            Err(e) => {
-                err_msg = Some(e.to_string());
+    for sub_attempt in 0..4usize {
+        let worker = AutonomousSubagentWorker {
+            subagent_id: subagent_id.clone(),
+            role: role.clone(),
+            title: title.clone(),
+            read_only,
+            state: state.clone(),
+            space_id,
+            cartridge_id: cartridge_id.clone(),
+            binding: binding.clone(),
+            auth: auth.clone(),
+            tracker: tracker.clone(),
+            run_id: parent_run_id.clone(),
+            mutated_flag: mutated_flag.clone(),
+        };
+
+        let mut builder = worker.prompt(contextual_prompt.clone());
+        if !prior_history.is_empty() {
+            builder = builder.messages(prior_history.clone());
+        }
+
+        let mut stream = builder.stream();
+        err_msg = None;
+        let mut last_parent_touch = Instant::now();
+
+        while let Some(ev_item) = stream.next().await {
+            if state.event_bus.is_cancelled(&parent_run_id) {
+                err_msg = Some("父会话已收到取消指令，子智能体安全中止".into());
                 break;
             }
-            _ => {}
+            match ev_item {
+                Ok(Event::ReasoningDelta { .. }) => {
+                    if last_parent_touch.elapsed() >= Duration::from_millis(1200) {
+                        last_parent_touch = Instant::now();
+                        state.event_bus.touch_run_activity(
+                            &parent_run_id,
+                            Some(&format!("子智能体「{title}」正在推理规划…")),
+                        );
+                    }
+                }
+                Ok(Event::TextDelta { delta, .. }) => {
+                    streamed_text.push_str(&delta);
+                    if last_parent_touch.elapsed() >= Duration::from_millis(1200) {
+                        last_parent_touch = Instant::now();
+                        state.event_bus.touch_run_activity(
+                            &parent_run_id,
+                            Some(&format!("子智能体「{title}」正在输出阶段报告…")),
+                        );
+                    }
+                }
+                Ok(Event::ToolCall(tc)) => {
+                    step_traces.push(SubagentStepTrace {
+                        tool: tc.name.clone(),
+                        status: "running".into(),
+                        summary: String::new(),
+                    });
+                    let step_no = step_traces.len();
+                    task_rec.report_excerpt =
+                        Some(format!("第 {step_no} 步：执行工具 `{}`…", tc.name));
+                    task_rec.tool_steps =
+                        serde_json::to_value(&step_traces).unwrap_or_else(|_| json!([]));
+                    let _ = state.store.upsert_bunny_task(&task_rec);
+                    state.event_bus.touch_run_activity(
+                        &parent_run_id,
+                        Some(&format!(
+                            "子智能体「{title}」第 {step_no} 步：执行 `{}`…",
+                            tc.name
+                        )),
+                    );
+                    state.event_bus.emit(StudioSseEvent::SubagentTaskUpdated {
+                        space_id,
+                        task: serde_json::to_value(&task_rec).unwrap_or_default(),
+                    });
+                }
+                Ok(Event::ToolResult { result, preliminary }) if !preliminary => {
+                    let snip: String = result.output.as_text().chars().take(240).collect();
+                    if let Some(last) = step_traces.iter_mut().rev().find(|s| s.status == "running")
+                    {
+                        last.status = if result.failed {
+                            "failed".into()
+                        } else {
+                            "completed".into()
+                        };
+                        last.summary = snip;
+                    }
+                    task_rec.tool_steps =
+                        serde_json::to_value(&step_traces).unwrap_or_else(|_| json!([]));
+                    let _ = state.store.upsert_bunny_task(&task_rec);
+                    state.event_bus.touch_run_activity(
+                        &parent_run_id,
+                        Some(&format!(
+                            "子智能体「{title}」已完成工具 `{}` (共 {} 步)…",
+                            result.name,
+                            step_traces.len()
+                        )),
+                    );
+                }
+                Ok(Event::Finished(resp)) => {
+                    final_resp = Some(resp);
+                }
+                Err(e) => {
+                    err_msg = Some(e.to_string());
+                    break;
+                }
+                _ => {}
+            }
         }
+
+        if final_resp.is_some() {
+            break;
+        }
+        if let Some(ref e) = err_msg
+            && sub_attempt < 3
+            && !state.event_bus.is_cancelled(&parent_run_id)
+            && is_transient_recoverable_stream_error(e)
+        {
+            let delay_ms = match sub_attempt {
+                0 => 1500,
+                1 => 3000,
+                _ => 6000,
+            };
+            state.event_bus.touch_run_activity(
+                &parent_run_id,
+                Some(&format!(
+                    "⚡ 子智能体「{title}」检测到网络/上游波动，正在第 {}/3 次自动重试…",
+                    sub_attempt + 1
+                )),
+            );
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            streamed_text.clear();
+            continue;
+        }
+        break;
     }
 
     let mutated = mutated_flag.load(Ordering::Relaxed);
@@ -2954,21 +4037,32 @@ async fn execute_subagent_turn_isolated(
             ("completed".to_string(), txt, resp.messages)
         }
         (None, Some(e)) => (
-            "failed".to_string(),
-            format!("Subagent execution error: {e}"),
+            if !streamed_text.trim().is_empty() || !step_traces.is_empty() {
+                "interrupted".to_string()
+            } else {
+                "failed".to_string()
+            },
+            if streamed_text.trim().is_empty() {
+                format!("Subagent execution error: {e}")
+            } else {
+                format!("{streamed_text}\n\n[Subagent interrupted: {e}]")
+            },
             Vec::new(),
         ),
-        (None, None) => (
-            "completed".to_string(),
-            streamed_text,
-            Vec::new(),
-        ),
+        (None, None) => ("completed".to_string(), streamed_text, Vec::new()),
     };
 
     abort_guard.defused = true;
     task_rec.status = status_str.clone();
-    task_rec.report_excerpt = Some(report_text.chars().take(280).collect());
+    task_rec.report_excerpt = Some(report_text.chars().take(320).collect());
+    task_rec.full_report_text = report_text.clone();
+    task_rec.tool_steps = serde_json::to_value(&step_traces).unwrap_or_else(|_| json!([]));
     let _ = state.store.upsert_bunny_task(&task_rec);
+    state.store.checkpoint_wal_passive();
+    state.event_bus.touch_run_activity(
+        &parent_run_id,
+        Some(&format!("子智能体「{title}」已完成 ({status_str})")),
+    );
     state.event_bus.emit(StudioSseEvent::SubagentTaskUpdated {
         space_id,
         task: serde_json::to_value(&task_rec).unwrap_or_default(),
@@ -3135,7 +4229,10 @@ async fn spawn_parallel_subagents(
         return Err(laravel::abort_with(422, "tasks list cannot be empty"));
     }
     let capped: Vec<ParallelSubagentSpec> = tasks.into_iter().take(6).collect();
-    ctx.progress(format!("Running {} parallel subagents concurrently...", capped.len()));
+    let total_parallel = capped.len();
+    ctx.progress(format!(
+        "并行运行 {total_parallel} 个子智能体中 (实时同步心跳)…"
+    ));
 
     let mut join_set = JoinSet::new();
     for (idx, item) in capped.into_iter().enumerate() {
@@ -3189,7 +4286,17 @@ async fn spawn_parallel_subagents(
     let mut results: Vec<(usize, Value)> = Vec::new();
     while let Some(joined) = join_set.join_next().await {
         if let Ok(pair) = joined {
+            let done_title = pair
+                .1
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("子任务")
+                .to_string();
             results.push(pair);
+            ctx.progress(format!(
+                "并行子智能体已完成 {}/{total_parallel} (最新完成: {done_title})…",
+                results.len()
+            ));
         }
     }
     results.sort_by_key(|(i, _)| *i);
@@ -3385,13 +4492,32 @@ impl Agent for DirectorBunnyAgent {
                 "   - `web_search` automatically searches 8 engines AND deep-reads top result pages via `taehnkim/webxtract` + GitHub Raw fast-path.\n",
                 "   - `download_file` downloads reference images, 3D models (`.glb`/`.stl`/`.obj`), videos, audio, PDFs, or datasets into `storage/downloads/space_{{id}}/`.\n",
                 "   - `inspect_media` lets you directly view and critique rendered 3D images (`\"preview\"`, `\"contact_sheet\"`, `\"filmstrip\"`), animations (`\"video\"`), and downloaded/uploaded images, videos, or audio — strictly governed by `<active_model_modality_tags>` (`image`, `video`, `audio`, `pdf`) and connected multimodal models!\n",
-                "3. Authentic Rattle (`.rt`) & AnTT (`.antt`) Formal Verification on Google Colab Linux:\n",
+                "   - Zero-Shell Project Workspace File Sandbox & Embedded TypeScript + `math3d` Engine:\n",
+                "     * NEVER guess complex 3D trig, robotic arm DH/IK joint coordinates, gear centers, spline points, or clearance tolerances in your head! Execute TypeScript/ES2024 code in <2ms via `ws_run_code` using built-in `math3d` (`solveIkCCD`, `forwardKinematicsDH`, `involuteGear`, `catmullRomSpline`, `checkBoxesClearance`, `solveLinear`), `fs` (`readText`, `writeText`, `readJson`, `writeJson`, `analyze`), and `bob.eval`!\n",
+                "     * Organize complex multi-part projects modularly inside the project workspace (`ws_list_files`, `ws_read_file`, `ws_write_file`, `ws_edit_file`, `ws_analyze_file`): e.g. save subagent subsystems in `parts/*.pipe`, computed kinematic parameters in `data/*.json`, generator scripts in `scripts/*.ts`, and inspect generated `@artifacts/space_{{id}}_live.glb` or `.stl`/`.csv` files via `ws_analyze_file`!\n",
+                "   - Multi-Part Decomposition, Real-Time Exploded Views & Bambu Lab P2S 3D Printing Workflow:\n",
+                "     * When the user asks to split an assembly into parts, inspect/render an exploded view, prepare 3D printing plates/infill/supports, or connect/print to their Bambu Lab P2S (`拓竹 P2S`, 256×256×256mm, 0.4mm hardened steel nozzle), load `bambu-p2s-3d-printing` via `load_skill` and use:\n",
+                "       - `decompose_assembly_parts` (extracts standalone `parts/<name>.pipe` + auto-oriented mm `parts/<name>.stl`, separating `printable` vs `cots_hardware` vs `environment`),\n",
+                "       - `configure_exploded_view` (configures semantic 3-stage disassembly vectors `[dx, dy, dz]` & decoupled canvas targets),\n",
+                "       - `layout_and_audit_3d_print` (DFAM printability audit + 256×256mm P2S multi-plate nesting + `.3mf` bundle export),\n",
+                "       - `slice_3d_print_plates` (delegates tree/organic or normal support generation & gyroid/cubic infill slicing to Bambu Studio / OrcaSlicer CLI -> `.gcode.3mf`),\n",
+                "       - `query_or_control_3d_printer` & `dispatch_bambu_print_job` (direct LAN SSDP discovery, MQTT/TLS `:8883` telemetry/AMS check, and Implicit FTPS `:990` print dispatch).\n",
+                "4. Authentic Rattle (`.rt`) & AnTT (`.antt`) Formal Verification on Google Colab Linux:\n",
                 "   - Use `rattle_prove_and_compile` (and `load_skill` with `\"rattle\"` / `\"antt\"`) to prove cubical `.antt` theorems via Anthropic's `antt check --no-cache` and compile/run `.rt` 3D watertight manifold, ray-tracing, kinematics, or arena kernels natively on Google Colab `x86_64-linux`!\n",
-                "4. Domain Skills (`SKILL.md`), Static vs. Animated 3D Rule & Watertight Topology:\n",
-                "   - Static vs. Animated 3D Rule: When the user asks to design/model a 3D object WITHOUT asking for animation or video, ALWAYS use `render(frames=1, size=(640, 640), spp=32)` with fixed static `camera(...)` and static part transforms — NEVER add `rot(..., t)` turntable spinning or orbiting `camera(...t...)` unless animation is requested!\n",
+                "5. Domain Skills (`SKILL.md`), Multi-Scale Interior/Exterior 3D Spatial Inspection, Static vs. Animated Rule & Watertight Topology:\n",
+                "   - Static vs. Animated 3D Rule: When the user asks to design/model a 3D object WITHOUT asking for animation or video, ALWAYS use crisp HD resolution `render(frames=1, size=(1280, 960), spp=48, denoise=true)` (or `size=(1600, 900), spp=48, denoise=true` for widescreen scenes) with fixed static `camera(...)` and static part transforms — NEVER add `rot(..., t)` turntable spinning or orbiting `camera(...t...)` unless animation is requested!\n",
+                "   - 360° & Interior/Exterior Spatial Mastery (`diagnose_3d_spatial_structure` + `spatial_probe_3d`, skill `spatial-inspection-and-cutaway`):\n",
+                "     * STRICT PHYSICAL SHELL INTEGRITY RULE: NEVER cut permanent 'showcase holes', missing walls, or peeled roofs (`- _cut_side`, `_body_show`, missing roof panels) into `scene.pipe` just to make interior parts visible from an exterior camera! Always model and commit the 100% physically intact, closed outer hull/roof/doors/transparent-glass-windows TOGETHER WITH the full interior cabin/mechanisms in `scene.pipe`!\n",
+                "     * NEVER rely solely on a single exterior shot or 4-view when modeling complex assemblies with interiors (e.g. metro trains/carriages, buildings, rooms, vehicles, enclosures) or fine nested mechanisms (robotic arms, gears, bearings, watches)!\n",
+                "     * Call `diagnose_3d_spatial_structure` to detect every `interior_occluded` part hidden inside outer shells, measure exact triangle-mesh `clearance(part_a, part_b)` / `section(part, z)`, and get tailored probe recipes.\n",
+                "     * Call `spatial_probe_3d` (100% non-destructive — never mutates `scene.pipe`!) to inspect every detail in HD/2K/4K: use `mode: \"orbit_6view\"` (360° 6-angle including rear & underside bogies, immune to distant skylines/fog), `mode: \"interior_endoscope\"` (steps inside cabins/rooms with auto fill lights & 4-way interior panorama), `mode: \"section_cutaway\"` (3D `bisect` Dollhouse cutaway peeling walls/roofs or true engineering cross-section), `mode: \"zoom_macro\"` (close-up telephoto on joints/gears/noses), and `mode: \"xray_peel\"`, setting `auto_vlm_critique: true` so even text-only models receive full visual VLM feedback alongside `retinal_visibility` pixel tables!\n",
                 "   - When 3D animation IS requested, load `animation-choreography` + `load_progressive_domain_spec` (`anim` / `rig`), verify motion via `preview_animation_filmstrip`, and call `render_animation_video` for `.mp4`/`.gif` output.\n",
                 "   - Prefix EVERY intermediate CSG cutter/blank with `_` (e.g. `_outer`, `_inner_cut`), NEVER merge distinct-material parts with `+`, honor `<active_constraint_ledger>`, and inspect your rendered `\"preview\"` via `inspect_media` when verifying visual quality.\n",
-                "5. Progress Updates, Step Checklists & Status Narratives (`report_progress` — Codex / Claude Code / Antigravity Harness Pattern):\n",
+                "   - Bob-Pipe Critical Grammar & Efficiency:\n",
+                "     * Operator Precedence: `+` and `-` bind tighter than `|`, so ALWAYS wrap piped operands in parens before `+` or `-`: write `((a | bevel(...)) + (b | move(...)))`, NEVER `(a | bevel(...) + b)`.\n",
+                "     * Cylinder Rim Bevels: `top_rim`/`bottom_rim`/`outer_rim` select Z-facing rims; for X/Y cylinders, bevel along Z BEFORE `rot(...)` or use `bevel(all, r)`.\n",
+                "     * Zero Redundant Spec Reloads: Load each needed spec/skill AT MOST ONCE per task (never reload specs already present in context or `<checkpoint_continuation_context>`), and keep per-step reasoning focused and action-oriented.\n",
+                "6. Progress Updates, Step Checklists & Status Narratives (`report_progress` — Codex / Claude Code / Antigravity Harness Pattern):\n",
                 "   - Keep the user clearly informed across multi-step work (2+ tool phases: 3D modeling + visual inspection, animation rigging + video render, Colab Rattle proof + compile, or multi-step research)!\n",
                 "   - Zero-Latency Parallel Rule: ALWAYS call `report_progress` IN PARALLEL alongside the first real tool call of a phase (never alone by itself in a turn!).\n",
                 "   - At the start of a multi-step task (3+ steps), pass `focus`, `steps` (first step `\"in_progress\"`, rest `\"pending\"`), and a concise 1-sentence `narrative` outlining your plan.\n",
@@ -3474,11 +4600,25 @@ impl Agent for DirectorBunnyAgent {
 
         ai::tools![
             report_progress,
+            ws_list_files,
+            ws_read_file,
+            ws_write_file,
+            ws_edit_file,
+            ws_analyze_file,
+            ws_run_code,
+            decompose_assembly_parts,
+            configure_exploded_view,
+            layout_and_audit_3d_print,
+            slice_3d_print_plates,
+            query_or_control_3d_printer,
+            dispatch_bambu_print_job,
             web_search,
             docs_lookup,
             web_extract,
             download_file,
             inspect_media,
+            diagnose_3d_spatial_structure,
+            spatial_probe_3d,
             rattle_prove_and_compile,
             list_skills,
             load_skill,
@@ -3561,12 +4701,12 @@ impl Agent for DirectorBunnyAgent {
     }
 
     async fn prepare_step(&self, mut step: PendingStep) -> laravel::Result<PendingStep> {
-        if step.messages().len() > 18 {
+        if step.messages().len() > 24 {
             let pruned = ai::prune_messages(
                 step.messages(),
                 &Prune::default()
                     .reasoning(Keep::LastMessages(1))
-                    .tool_calls(Keep::LastMessages(5)),
+                    .tool_calls(Keep::LastMessages(8)),
             );
             step = step.replace_history(pruned);
         }
@@ -3574,7 +4714,7 @@ impl Agent for DirectorBunnyAgent {
     }
 
     fn stop_when(&self) -> Vec<Stop> {
-        vec![Stop::after_steps(16)]
+        vec![Stop::after_steps(48)]
     }
 }
 
@@ -3725,22 +4865,25 @@ pub async fn execute_streaming_agent_turn_with_run_id(
         Some(part) => format!("[🎯 选中部件 `{part}`] {user_prompt}"),
         None => user_prompt.to_string(),
     };
-    let _ = state.store.append_studio_message(
-        &conv_id,
-        space_id,
-        "user",
-        "User",
-        "",
-        "",
-        "",
-        &user_text_recorded,
-        &json!([]),
-        &json!([]),
-        None,
-        &json!([]),
-        0.0,
-        &json!({}),
-    );
+    let user_msg_id = state
+        .store
+        .append_studio_message(
+            &conv_id,
+            space_id,
+            "user",
+            "User",
+            "",
+            "",
+            "",
+            &user_text_recorded,
+            &json!([]),
+            &json!([]),
+            None,
+            &json!([]),
+            0.0,
+            &json!({}),
+        )
+        .ok();
 
     // Resolve REAL live credentials — zero mock keyword templates!
     let Some((live_auth, active_binding)) = resolve_live_provider_for_role(
@@ -3857,6 +5000,33 @@ pub async fn execute_streaming_agent_turn_with_run_id(
         aesthetic_lock_applied: policy.aesthetic_protection_lock || lock_upgraded,
     });
 
+    // Persist initial WAL Run Journal row BEFORE any LLM / tool call starts so sudden power loss
+    // at any moment during execution can always recover the run context!
+    let _ = state.store.upsert_run_journal(&AgentRunJournalRecord {
+        run_id: run_id.clone(),
+        space_id,
+        conversation_id: conv_id.clone(),
+        cartridge_id: cartridge_id.to_string(),
+        user_message_id: user_msg_id,
+        assistant_message_id: None,
+        user_prompt: user_prompt.to_string(),
+        provider_slug: live_auth.provider_slug.clone(),
+        model_used: active_binding.model_id.clone(),
+        regime_used: format!("{regime:?}"),
+        status: "running".into(),
+        phase: "planning".into(),
+        step_index: 0,
+        thinking_text: String::new(),
+        partial_text: String::new(),
+        tool_calls: json!([]),
+        subagent_runs: json!([]),
+        timeline_segments: json!([]),
+        last_error: None,
+        retry_count: 0,
+        started_at: "now".into(),
+        updated_at: "now".into(),
+    });
+
     let target_clause = target_part_hint
         .filter(|s| !s.trim().is_empty())
         .map(|p| format!("\n<selected_viewport_part>{p}</selected_viewport_part>"))
@@ -3891,14 +5061,16 @@ pub async fn execute_streaming_agent_turn_with_run_id(
         run_id: run_id.clone(),
     };
 
-    let mut prompt_builder = bunny.prompt(full_prompt).middleware(FormalIncentiveLoopMiddleware {
-        state: state.clone(),
-        space_id,
-        run_id: run_id.clone(),
-        tracker: tracker.clone(),
-        cancelled: cancelled.clone(),
-        max_total_tokens: 220_000,
-    });
+    let mut prompt_builder = bunny
+        .prompt(full_prompt.clone())
+        .middleware(FormalIncentiveLoopMiddleware {
+            state: state.clone(),
+            space_id,
+            run_id: run_id.clone(),
+            tracker: tracker.clone(),
+            cancelled: cancelled.clone(),
+            max_total_tokens: 2_400_000,
+        });
     if prior_history.len() > 1 {
         // Exclude the user message we just appended at tail so it is not duplicated
         let hist_slice = prior_history[..prior_history.len().saturating_sub(1)].to_vec();
@@ -3915,7 +5087,9 @@ pub async fn execute_streaming_agent_turn_with_run_id(
         &conv_id,
         cartridge_id,
         user_prompt,
+        Some(full_prompt.as_str()),
         &run_id,
+        &cancelled,
         &format!("{regime:?}"),
         &active_binding,
         &live_auth,
@@ -4020,8 +5194,8 @@ pub async fn resume_paused_tool_approval(
             space_id: paused.space_id,
             run_id: run_id.clone(),
             tracker: tracker.clone(),
-            cancelled,
-            max_total_tokens: 180_000,
+            cancelled: cancelled.clone(),
+            max_total_tokens: 2_400_000,
         })
         .stream();
 
@@ -4033,7 +5207,9 @@ pub async fn resume_paused_tool_approval(
         conversation_id,
         &paused.cartridge_id,
         &paused.user_goal,
+        None,
         &run_id,
+        &cancelled,
         "ResumedApproval",
         &active_binding,
         &live_auth,
@@ -4048,6 +5224,172 @@ pub async fn resume_paused_tool_approval(
     res
 }
 
+/// Heuristic classifier for transient network / transport / upstream overload errors that are safe
+/// to auto-resume from a mid-turn WAL checkpoint without bothering the user!
+pub fn is_transient_recoverable_stream_error(err_msg: &str) -> bool {
+    let low = err_msg.to_ascii_lowercase();
+    if low.contains("invalid api key")
+        || low.contains("unauthorized_client")
+        || low.contains("invalid_grant")
+        || low.contains("monthly")
+        || low.contains("billing")
+    {
+        return false;
+    }
+    low.contains("transport")
+        || low.contains("decoding response body")
+        || low.contains("connection reset")
+        || low.contains("broken pipe")
+        || low.contains("timed out")
+        || low.contains("timeout")
+        || low.contains("eof")
+        || low.contains("unexpected end")
+        || low.contains("dns")
+        || low.contains("tls")
+        || low.contains("http 408")
+        || low.contains("http 429")
+        || low.contains("500")
+        || low.contains("502")
+        || low.contains("503")
+        || low.contains("504")
+        || low.contains("529")
+        || low.contains("overloaded")
+        || low.contains("unavailable")
+        || low.contains("resource_exhausted")
+        || low.contains("rate limit")
+        || low.contains("too many requests")
+        || low.contains("429")
+        || low.contains("stream error")
+        || low.contains("internal")
+        || low.contains("connection closed")
+        || low.contains("channel closed")
+        || low.contains("incomplete message")
+        || low.contains("h2 protocol")
+        || low.contains("hyper")
+        || low.contains("network")
+        || low.contains("temporarily")
+        || low.contains("try again")
+        || low.contains("deadline")
+        || low.contains("aborted")
+}
+
+/// Builds a compact, high-fidelity `<checkpoint_continuation_context>` prompt envelope containing
+/// all already-completed tool & subagent findings so `DirectorBunny` resumes from Step `k+1`
+/// WITHOUT re-running expensive completed subagents or web searches!
+pub fn build_checkpoint_continuation_prompt(
+    store: &StudioStore,
+    space_id: i64,
+    conv_id: &str,
+    cartridge_id: &str,
+    original_user_goal: &str,
+    saved_tool_records: &Value,
+    partial_thinking: &str,
+    partial_text: &str,
+    interruption_reason: &str,
+) -> String {
+    let (_, constraints_block) = store
+        .active_constraints_capped_500_tok(space_id)
+        .unwrap_or_default();
+    let (_, current_script) = store
+        .get_space_script_and_cartridge(space_id)
+        .unwrap_or_default();
+    let subagent_tasks = store
+        .list_bunny_tasks_for_conversation(space_id, conv_id)
+        .unwrap_or_default();
+
+    let mut completed_tools_digest = String::new();
+    if let Some(arr) = saved_tool_records.as_array() {
+        for (idx, tc) in arr.iter().enumerate() {
+            let name = tc.get("name").and_then(Value::as_str).unwrap_or("tool");
+            let status = tc
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("completed");
+            let args_compact: String = tc
+                .get("arguments")
+                .map(Value::to_string)
+                .unwrap_or_default()
+                .chars()
+                .take(400)
+                .collect();
+            let preview: String = tc
+                .get("output_preview")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .chars()
+                .take(8_000)
+                .collect();
+            completed_tools_digest.push_str(&format!(
+                "  {}. `{name}` [status={status}] args={args_compact}\n     output={preview}\n",
+                idx + 1
+            ));
+        }
+    }
+
+    let mut subagent_reports_block = String::new();
+    for task in subagent_tasks.iter().take(8) {
+        let body = if !task.full_report_text.trim().is_empty() {
+            task.full_report_text
+                .chars()
+                .take(14_000)
+                .collect::<String>()
+        } else {
+            task.report_excerpt.clone().unwrap_or_default()
+        };
+        subagent_reports_block.push_str(&format!(
+            "  - Subagent `{}` (role=`{}`, title=`{}`, status=`{}`, model=`{}`):\n{}\n\n",
+            task.id, task.role, task.subtask_kind, task.status, task.model_bound, body
+        ));
+    }
+
+    let think_tail: String = partial_thinking
+        .chars()
+        .rev()
+        .take(1_800)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let draft_tail: String = partial_text.chars().take(2_500).collect();
+
+    format!(
+        concat!(
+            "{constraints}\n",
+            "<active_domain_cartridge>{cartridge}</active_domain_cartridge>\n",
+            "<current_workspace_script>\n{script}\n</current_workspace_script>\n\n",
+            "<checkpoint_continuation_context reason=\"{reason}\">\n",
+            "IMPORTANT — CHECKPOINT CONTINUATION MODE:\n",
+            "The previous execution of this request was interrupted (`{reason}`) AFTER completing earlier steps.\n",
+            "1. DO NOT repeat already-completed spec lookups, skill loads, web searches, or completed subagents listed below if their findings/code are sufficient!\n",
+            "2. If a subagent report below was truncated or incomplete and only its partial summary exists, complete the missing geometry/synthesis directly or spawn only the missing delta.\n",
+            "3. Proceed IMMEDIATELY to the remaining assembly, `evaluate_workspace_script`, visual verification, and concise final response to the user!\n\n",
+            "Completed Tool Steps from WAL Checkpoint:\n{tools}\n",
+            "Persisted Subagent Reports in Workspace Task Ledger:\n{subs}\n",
+            "Prior Reasoning Tail Before Interruption:\n{think}\n",
+            "Prior Partial Draft (if any):\n{draft}\n",
+            "</checkpoint_continuation_context>\n\n",
+            "Original User Request to Complete:\n{goal}"
+        ),
+        constraints = constraints_block,
+        cartridge = cartridge_id,
+        script = current_script,
+        reason = interruption_reason,
+        tools = if completed_tools_digest.is_empty() {
+            "  (none recorded)\n".to_string()
+        } else {
+            completed_tools_digest
+        },
+        subs = if subagent_reports_block.is_empty() {
+            "  (none recorded)\n".to_string()
+        } else {
+            subagent_reports_block
+        },
+        think = think_tail,
+        draft = draft_tail,
+        goal = original_user_goal,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn consume_director_stream(
     mut stream: ai::Stream<String>,
@@ -4057,7 +5399,9 @@ async fn consume_director_stream(
     conv_id: &str,
     cartridge_id: &str,
     user_goal: &str,
+    initial_prompt_opt: Option<&str>,
     run_id: &str,
+    cancelled_flag: &Arc<AtomicBool>,
     regime_label: &str,
     active_binding: &RoleBinding,
     live_auth: &DecryptedProviderAuth,
@@ -4066,238 +5410,600 @@ async fn consume_director_stream(
     tracker: &Arc<Mutex<TrajectoryIncentiveTracker>>,
     epoch_before: i64,
 ) -> Result<OrchestratedTurnOutcome, String> {
+    const MAX_AUTO_NETWORK_RETRIES: usize = 4;
+    const MAX_AUTO_CONTINUATION_WAVES: usize = 3;
+
     let mut thinking_acc = String::new();
     let mut last_seen_think_step: Option<usize> = None;
     let mut text_acc = String::new();
     let mut tool_records: Vec<Value> = Vec::new();
+    let mut journal_tool_records: Vec<Value> = Vec::new();
     let mut subagent_records: Vec<Value> = Vec::new();
     let mut verifier_already_called = false;
     let mut final_resp = None;
+    let mut step_counter: usize = 0;
+    let mut auto_network_retries: usize = 0;
+    let mut auto_continuation_waves: usize = 0;
+    let mut accumulated_input_tokens: u64 = 0;
+    let mut accumulated_cached_tokens: u64 = 0;
+    let mut accumulated_output_tokens: u64 = 0;
+    let mut accumulated_reasoning_tokens: u64 = 0;
+    let mut last_wal_flush = Instant::now();
 
-    while let Some(ev_res) = stream.next().await {
-        let ev = match ev_res {
-            Ok(e) => e,
-            Err(err) => {
-                let err_s = err.to_string();
-                let has_partial_progress = !tool_records.is_empty()
-                    || !thinking_acc.trim().is_empty()
-                    || !text_acc.trim().is_empty();
-                let mut persisted_partial = false;
-                if has_partial_progress {
-                    let mut timeline_segments = state.event_bus.snapshot_timeline_segments(run_id);
-                    let has_any_think_seg = timeline_segments
-                        .iter()
-                        .any(|s| matches!(s, TurnTimelineSegment::Thinking { .. }));
-                    if !has_any_think_seg && !thinking_acc.trim().is_empty() {
-                        timeline_segments.insert(
-                            0,
-                            TurnTimelineSegment::Thinking {
-                                segment_id: "think_0".into(),
-                                step_index: 0,
-                                text: thinking_acc.clone(),
-                                finished: true,
-                            },
-                        );
+    let flush_journal = |phase_str: &str,
+                         step_no: usize,
+                         think: &str,
+                         txt: &str,
+                         j_tools: &[Value],
+                         subs: &[Value],
+                         passive_ckpt: bool| {
+        let segs = state.event_bus.snapshot_timeline_segments(run_id);
+        let segs_json = serde_json::to_value(&segs).unwrap_or_else(|_| json!([]));
+        let _ = state.store.update_run_journal_checkpoint(
+            run_id,
+            "running",
+            phase_str,
+            step_no,
+            think,
+            txt,
+            &json!(j_tools),
+            &json!(subs),
+            &segs_json,
+            None,
+            None,
+        );
+        if passive_ckpt {
+            state.store.checkpoint_wal_passive();
+        }
+    };
+
+    loop {
+        let mut mid_turn_auto_retry_err: Option<String> = None;
+
+        while let Some(ev_res) = stream.next().await {
+            let ev = match ev_res {
+                Ok(e) => e,
+                Err(err) => {
+                    let err_s = err.to_string();
+
+                    // Automatic Multi-Attempt Self-Healing Retry: seamlessly recover from transient
+                    // network/SSE/5xx/429/timeout blips (up to 4 attempts with exponential backoff),
+                    // whether 0 tools or 20 tools have completed so far!
+                    if auto_network_retries < MAX_AUTO_NETWORK_RETRIES
+                        && !state.event_bus.is_cancelled(run_id)
+                        && state.event_bus.stall_reason(run_id).is_none()
+                        && is_transient_recoverable_stream_error(&err_s)
+                    {
+                        mid_turn_auto_retry_err = Some(err_s);
+                        break;
                     }
+
+                    let raw_timeline = serde_json::to_value(
+                        state.event_bus.snapshot_timeline_segments(run_id),
+                    )
+                    .unwrap_or_else(|_| json!([]));
+                    let healed_timeline = StudioStore::synthesize_timeline_from_checkpoint(
+                        &thinking_acc,
+                        &json!(tool_records),
+                        &raw_timeline,
+                    );
+                    let has_partial_progress = !tool_records.is_empty()
+                        || !thinking_acc.trim().is_empty()
+                        || !text_acc.trim().is_empty();
+
+                    let done_cnt = tool_records
+                        .iter()
+                        .filter(|t| t.get("status").and_then(Value::as_str) == Some("completed"))
+                        .count();
                     let notice_reply = if text_acc.trim().is_empty() {
-                        format!("> ⚠️ **流式传输中断（已保留上方已完成工具与思考记录）**\n>\n> `{err_s}`")
+                        format!(
+                            "> ⚠️ **网络连接或流传输异常中断（已将已完成 {done_cnt} 项步骤安全存入 WAL 检查点）**\n>\n> `{err_s}`\n>\n> 网络恢复后点击下方 **「从断点继续执行」** 即可直接复用已完成工具与子智能体成果继续执行。"
+                        )
                     } else {
                         format!(
-                            "{text_acc}\n\n---\n> ⚠️ **流式传输中断（已保留已完成内容与工具记录）**: `{err_s}`"
+                            "{text_acc}\n\n---\n> ⚠️ **网络流传输异常中断（已安全存入 WAL 检查点，保留 {done_cnt} 项已完成步骤）**: `{err_s}`"
                         )
                     };
-                    let timeline_json =
-                        serde_json::to_value(&timeline_segments).unwrap_or_else(|_| json!([]));
-                    persisted_partial = state
-                        .store
-                        .append_studio_message_with_timeline(
-                            conv_id,
-                            space_id,
-                            "assistant",
-                            "DirectorBunny",
-                            &active_binding.model_id,
-                            regime_label,
-                            &thinking_acc,
-                            &notice_reply,
-                            &json!(tool_records),
-                            &json!(subagent_records),
-                            None,
-                            &json!([]),
-                            0.0,
-                            &json!({}),
-                            &timeline_json,
-                        )
-                        .is_ok();
-                }
-                state
-                    .event_bus
-                    .transition_phase(run_id, RunStatePhase::Failed, err_s.clone());
-                state.event_bus.emit(StudioSseEvent::RunError {
-                    run_id: run_id.to_string(),
-                    space_id,
-                    conversation_id: conv_id.to_string(),
-                    error: err_s.clone(),
-                });
-                if persisted_partial {
-                    return Err(format!("[PARTIAL_SAVED] Agent stream error: {err_s}"));
-                }
-                return Err(format!("Agent stream error: {err_s}"));
-            }
-        };
+                    let usage_meta = json!({
+                        "recoverable": true,
+                        "recoverable_run_id": run_id,
+                        "recovery_kind": "network_or_stream_error",
+                        "salvaged_tools": done_cnt,
+                        "steps": step_counter,
+                        "last_error": err_s,
+                    });
 
-        match ev {
-            Event::ReasoningDelta { delta, .. } => {
-                let (_seg_id, step_idx) =
-                    state
-                        .event_bus
-                        .record_reasoning_delta(run_id, "DirectorBunny", &delta);
-                if let Some(prev_idx) = last_seen_think_step
-                    && prev_idx != step_idx
-                    && !thinking_acc.ends_with("\n\n")
-                {
-                    thinking_acc.push_str("\n\n");
-                }
-                last_seen_think_step = Some(step_idx);
-                thinking_acc.push_str(&delta);
-            }
-            Event::TextDelta { delta, .. } => {
-                text_acc.push_str(&delta);
-                state
-                    .event_bus
-                    .record_text_delta(run_id, "DirectorBunny", &delta);
-            }
-            Event::ToolCall(tc) => {
-                if tc.name == "report_progress" {
-                    let focus = tc
-                        .arguments
-                        .get("focus")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    let narrative = tc.arguments.get("narrative").and_then(Value::as_str);
-                    let steps = tc
-                        .arguments
-                        .get("steps")
-                        .and_then(Value::as_array)
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|item| {
-                                    let title = item.get("title")?.as_str()?.trim().to_string();
-                                    if title.is_empty() {
-                                        return None;
-                                    }
-                                    let status = item
-                                        .get("status")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("pending")
-                                        .to_string();
-                                    Some(PlanStepItem { title, status })
-                                })
-                                .take(10)
-                                .collect::<Vec<_>>()
-                        });
-                    state.event_bus.record_progress_update(
+                    let mut persisted_msg_id: Option<i64> = None;
+                    if has_partial_progress {
+                        persisted_msg_id = state
+                            .store
+                            .append_studio_message_with_timeline(
+                                conv_id,
+                                space_id,
+                                "assistant",
+                                "DirectorBunny",
+                                &active_binding.model_id,
+                                "InterruptedCheckpoint",
+                                &thinking_acc,
+                                &notice_reply,
+                                &json!(tool_records),
+                                &json!(subagent_records),
+                                None,
+                                &json!([]),
+                                0.0,
+                                &usage_meta,
+                                &healed_timeline,
+                            )
+                            .ok();
+                    }
+                    let _ = state.store.update_run_journal_checkpoint(
                         run_id,
-                        focus,
-                        narrative,
-                        steps,
-                        "agent",
-                        Some("阶段进展"),
+                        "failed",
+                        "failed",
+                        step_counter,
+                        &thinking_acc,
+                        &notice_reply,
+                        &json!(journal_tool_records),
+                        &json!(subagent_records),
+                        &healed_timeline,
+                        persisted_msg_id,
+                        Some(&err_s),
                     );
-                    continue;
-                }
-                // Interim assistant prose before a tool call was promoted into `TurnTimelineSegment::Narrative`;
-                // clear `text_acc` so fallback `reply_text` only contains final-step deliverable text!
-                text_acc.clear();
-                if tc.name == "run_adversarial_verifier" {
-                    verifier_already_called = true;
-                }
-                let is_subagent = matches!(
-                    tc.name.as_str(),
-                    "spawn_subagent"
-                        | "spawn_parallel_subagents"
-                        | "send_subagent_input"
-                        | "wait_subagents"
-                        | "aesthetic_sculptor"
-                        | "cinematographer_animator"
-                        | "rattle_formal_prover"
-                        | "explore_indexer"
-                        | "spawn_background_bunny_task"
-                        | "spawn_parallel_speculative_fork"
-                );
-                if is_subagent {
-                    subagent_records.push(json!({
-                        "id": tc.id,
-                        "specialist": tc.name,
-                        "arguments": tc.arguments,
-                        "status": "running",
-                    }));
-                }
-                tool_records.push(json!({
-                    "id": tc.id,
-                    "name": tc.name,
-                    "arguments": tc.arguments,
-                    "status": "running",
-                }));
-                state.event_bus.record_tool_call_started(
-                    run_id,
-                    "DirectorBunny",
-                    &tc.id,
-                    &tc.name,
-                    &tc.arguments,
-                    is_subagent,
-                );
-            }
-            Event::ToolResult { result, preliminary } => {
-                if result.name == "report_progress" {
-                    continue;
-                }
-                let out_txt = result.output.as_text();
-                if preliminary {
+                    state.store.checkpoint_wal_passive();
+
                     state
                         .event_bus
-                        .record_tool_progress(run_id, &result.id, &out_txt);
-                } else {
-                    let preview: String = out_txt.chars().take(1200).collect();
-                    for tr in &mut tool_records {
-                        if tr["id"].as_str() == Some(result.id.as_str()) {
-                            tr["status"] = json!(if result.failed { "failed" } else { "completed" });
-                            tr["output_preview"] = json!(preview);
-                        }
+                        .transition_phase(run_id, RunStatePhase::Failed, err_s.clone());
+                    state.event_bus.emit(StudioSseEvent::RunError {
+                        run_id: run_id.to_string(),
+                        space_id,
+                        conversation_id: conv_id.to_string(),
+                        error: err_s.clone(),
+                    });
+                    if persisted_msg_id.is_some() {
+                        return Err(format!("[PARTIAL_SAVED] Agent stream error: {err_s}"));
                     }
-                    for sr in &mut subagent_records {
-                        if sr["id"].as_str() == Some(result.id.as_str()) {
-                            sr["status"] = json!(if result.failed { "failed" } else { "completed" });
-                            sr["summary"] = json!(preview);
-                        }
-                    }
-                    state.event_bus.record_tool_call_finished(
+                    return Err(format!("Agent stream error: {err_s}"));
+                }
+            };
+
+            match ev {
+                Event::ReasoningDelta { delta, .. } => {
+                    let (_seg_id, step_idx) = state.event_bus.record_reasoning_delta(
                         run_id,
                         "DirectorBunny",
-                        &result.id,
-                        &result.name,
-                        result.failed,
-                        &preview,
+                        &delta,
+                    );
+                    if let Some(prev_idx) = last_seen_think_step
+                        && prev_idx != step_idx
+                        && !thinking_acc.ends_with("\n\n")
+                    {
+                        thinking_acc.push_str("\n\n");
+                    }
+                    last_seen_think_step = Some(step_idx);
+                    thinking_acc.push_str(&delta);
+                    if last_wal_flush.elapsed() >= Duration::from_millis(2500) {
+                        last_wal_flush = Instant::now();
+                        flush_journal(
+                            "reasoning",
+                            step_counter,
+                            &thinking_acc,
+                            &text_acc,
+                            &journal_tool_records,
+                            &subagent_records,
+                            false,
+                        );
+                    }
+                }
+                Event::TextDelta { delta, .. } => {
+                    text_acc.push_str(&delta);
+                    state
+                        .event_bus
+                        .record_text_delta(run_id, "DirectorBunny", &delta);
+                    if last_wal_flush.elapsed() >= Duration::from_millis(2500) {
+                        last_wal_flush = Instant::now();
+                        flush_journal(
+                            "streaming_text",
+                            step_counter,
+                            &thinking_acc,
+                            &text_acc,
+                            &journal_tool_records,
+                            &subagent_records,
+                            false,
+                        );
+                    }
+                }
+                Event::ToolCall(tc) => {
+                    if tc.name == "report_progress" {
+                        let focus = tc
+                            .arguments
+                            .get("focus")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let narrative = tc.arguments.get("narrative").and_then(Value::as_str);
+                        let steps = tc
+                            .arguments
+                            .get("steps")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|item| {
+                                        let title =
+                                            item.get("title")?.as_str()?.trim().to_string();
+                                        if title.is_empty() {
+                                            return None;
+                                        }
+                                        let status = item
+                                            .get("status")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("pending")
+                                            .to_string();
+                                        Some(PlanStepItem { title, status })
+                                    })
+                                    .take(10)
+                                    .collect::<Vec<_>>()
+                            });
+                        state.event_bus.record_progress_update(
+                            run_id,
+                            focus,
+                            narrative,
+                            steps,
+                            "agent",
+                            Some("阶段进展"),
+                        );
+                        flush_journal(
+                            "progress_updated",
+                            step_counter,
+                            &thinking_acc,
+                            &text_acc,
+                            &journal_tool_records,
+                            &subagent_records,
+                            false,
+                        );
+                        continue;
+                    }
+                    step_counter += 1;
+                    // Interim assistant prose before a tool call was promoted into `TurnTimelineSegment::Narrative`;
+                    // clear `text_acc` so fallback `reply_text` only contains final-step deliverable text!
+                    text_acc.clear();
+                    if tc.name == "run_adversarial_verifier" {
+                        verifier_already_called = true;
+                    }
+                    let is_subagent = matches!(
+                        tc.name.as_str(),
+                        "spawn_subagent"
+                            | "spawn_parallel_subagents"
+                            | "send_subagent_input"
+                            | "wait_subagents"
+                            | "aesthetic_sculptor"
+                            | "cinematographer_animator"
+                            | "rattle_formal_prover"
+                            | "explore_indexer"
+                            | "spawn_background_bunny_task"
+                            | "spawn_parallel_speculative_fork"
+                    );
+                    if is_subagent {
+                        subagent_records.push(json!({
+                            "id": tc.id,
+                            "specialist": tc.name,
+                            "arguments": tc.arguments,
+                            "status": "running",
+                        }));
+                    }
+                    let rec_val = json!({
+                        "id": tc.id,
+                        "name": tc.name,
+                        "arguments": tc.arguments,
+                        "status": "running",
+                    });
+                    tool_records.push(rec_val.clone());
+                    journal_tool_records.push(rec_val);
+                    state.event_bus.record_tool_call_started(
+                        run_id,
+                        "DirectorBunny",
+                        &tc.id,
+                        &tc.name,
+                        &tc.arguments,
+                        is_subagent,
+                    );
+                    last_wal_flush = Instant::now();
+                    flush_journal(
+                        "executing_tools",
+                        step_counter,
+                        &thinking_acc,
+                        &text_acc,
+                        &journal_tool_records,
+                        &subagent_records,
+                        false,
                     );
                 }
+                Event::ToolResult { result, preliminary } => {
+                    if result.name == "report_progress" {
+                        continue;
+                    }
+                    let out_txt = result.output.as_text();
+                    if preliminary {
+                        state
+                            .event_bus
+                            .record_tool_progress(run_id, &result.id, &out_txt);
+                    } else {
+                        let ui_preview: String = out_txt.chars().take(2400).collect();
+                        let journal_preview: String = out_txt.chars().take(18_000).collect();
+                        let st_str = if result.failed { "failed" } else { "completed" };
+                        for tr in &mut tool_records {
+                            if tr["id"].as_str() == Some(result.id.as_str()) {
+                                tr["status"] = json!(st_str);
+                                tr["output_preview"] = json!(ui_preview);
+                            }
+                        }
+                        for jtr in &mut journal_tool_records {
+                            if jtr["id"].as_str() == Some(result.id.as_str()) {
+                                jtr["status"] = json!(st_str);
+                                jtr["output_preview"] = json!(journal_preview);
+                            }
+                        }
+                        for sr in &mut subagent_records {
+                            if sr["id"].as_str() == Some(result.id.as_str()) {
+                                sr["status"] = json!(st_str);
+                                sr["summary"] = json!(ui_preview);
+                            }
+                        }
+                        state.event_bus.record_tool_call_finished(
+                            run_id,
+                            "DirectorBunny",
+                            &result.id,
+                            &result.name,
+                            result.failed,
+                            &ui_preview,
+                        );
+                        let is_major_milestone = matches!(
+                            result.name.as_str(),
+                            "spawn_subagent"
+                                | "spawn_parallel_subagents"
+                                | "evaluate_workspace_script"
+                                | "rattle_prove_and_compile"
+                                | "render_animation_video"
+                        );
+                        last_wal_flush = Instant::now();
+                        flush_journal(
+                            "tool_finished",
+                            step_counter,
+                            &thinking_acc,
+                            &text_acc,
+                            &journal_tool_records,
+                            &subagent_records,
+                            is_major_milestone,
+                        );
+                    }
+                }
+                Event::ToolApprovalRequest { pending_approvals } => {
+                    state.event_bus.transition_phase(
+                        run_id,
+                        RunStatePhase::AwaitingApproval,
+                        "等待人工确认算力/远程操作…",
+                    );
+                    state.event_bus.emit(StudioSseEvent::ApprovalPaused {
+                        run_id: run_id.to_string(),
+                        space_id,
+                        conversation_id: conv_id.to_string(),
+                        pending_approvals: serde_json::to_value(&pending_approvals)
+                            .unwrap_or_default(),
+                    });
+                    flush_journal(
+                        "awaiting_approval",
+                        step_counter,
+                        &thinking_acc,
+                        &text_acc,
+                        &journal_tool_records,
+                        &subagent_records,
+                        true,
+                    );
+                }
+                Event::Finished(resp) => {
+                    final_resp = Some(resp);
+                }
+                _ => {}
             }
-            Event::ToolApprovalRequest { pending_approvals } => {
-                state.event_bus.transition_phase(
-                    run_id,
-                    RunStatePhase::AwaitingApproval,
-                    "等待人工确认算力/远程操作…",
+        }
+
+        if let Some(transient_err) = mid_turn_auto_retry_err {
+            auto_network_retries += 1;
+            let delay_ms = match auto_network_retries {
+                1 => 1_600,
+                2 => 3_200,
+                3 => 6_000,
+                _ => 10_000,
+            };
+            let err_brief: String = transient_err.chars().take(120).collect();
+            state.event_bus.record_progress_update(
+                run_id,
+                &format!(
+                    "⚡ 检测到网络或上游波动，正在第 {auto_network_retries}/{MAX_AUTO_NETWORK_RETRIES} 次自动重试续连…"
+                ),
+                Some(&format!(
+                    "瞬时流传输异常（`{err_brief}`），已保护已完成进度，{:.1}s 后自动无损重连。",
+                    delay_ms as f64 / 1000.0
+                )),
+                None,
+                "milestone",
+                Some("自动重试"),
+            );
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            if state.event_bus.is_cancelled(run_id) {
+                break;
+            }
+
+            // Clean up any dangling in-flight tool rows from the aborted HTTP request before retrying
+            tool_records.retain(|t| t.get("status").and_then(Value::as_str) != Some("running"));
+            journal_tool_records
+                .retain(|t| t.get("status").and_then(Value::as_str) != Some("running"));
+
+            let has_prior_work = !journal_tool_records.is_empty()
+                || !thinking_acc.trim().is_empty()
+                || !text_acc.trim().is_empty();
+            let retry_prompt = if has_prior_work {
+                let trailing_notices = state.deferred_tools.render_trailing_window_notices();
+                let skills_plugins_block =
+                    crate::skills_plugins::render_skills_and_plugins_prompt_context(
+                        &state.workspace_root,
+                    );
+                let active_modality_tags = crate::modality::resolve_effective_modality_tags(
+                    &state.store,
+                    &live_auth.provider_slug,
+                    &active_binding.model_id,
                 );
-                state.event_bus.emit(StudioSseEvent::ApprovalPaused {
+                let modality_clause = format!(
+                    "\n<active_model_modality_tags model=\"{}/{}\">{}</active_model_modality_tags>\n",
+                    live_auth.provider_slug,
+                    active_binding.model_id,
+                    active_modality_tags.join(", ")
+                );
+                let body = build_checkpoint_continuation_prompt(
+                    &state.store,
+                    space_id,
+                    conv_id,
+                    cartridge_id,
+                    user_goal,
+                    &json!(journal_tool_records),
+                    &thinking_acc,
+                    &text_acc,
+                    &format!(
+                        "Automatic retry #{auto_network_retries}/{MAX_AUTO_NETWORK_RETRIES} after transient error: {transient_err}"
+                    ),
+                );
+                format!("{trailing_notices}\n{skills_plugins_block}{modality_clause}{body}")
+            } else {
+                initial_prompt_opt
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| user_goal.to_string())
+            };
+
+            let cont_bunny = DirectorBunnyAgent {
+                laravel_app: laravel_app.clone(),
+                state: state.clone(),
+                space_id,
+                conversation_id: conv_id.to_string(),
+                cartridge_id: cartridge_id.to_string(),
+                policy: policy.clone(),
+                binding: active_binding.clone(),
+                auth: live_auth.clone(),
+                tracker: tracker.clone(),
+                run_id: run_id.to_string(),
+            };
+            stream = cont_bunny
+                .prompt(retry_prompt)
+                .middleware(FormalIncentiveLoopMiddleware {
+                    state: state.clone(),
+                    space_id,
                     run_id: run_id.to_string(),
+                    tracker: tracker.clone(),
+                    cancelled: cancelled_flag.clone(),
+                    max_total_tokens: 2_400_000,
+                })
+                .stream();
+            continue;
+        }
+
+        // Automatic Seamless Multi-Wave Continuation: if the wave hit its step ceiling while still
+        // executing tools (empty final reply, not awaiting human approval, and not cancelled/stalled),
+        // roll forward automatically into the next wave inside the SAME `run_id` without stopping!
+        if let Some(ref finished_wave) = final_resp {
+            let wave_has_no_final_reply =
+                finished_wave.output.trim().is_empty() && text_acc.trim().is_empty();
+            if wave_has_no_final_reply
+                && !finished_wave.is_awaiting_approval()
+                && !journal_tool_records.is_empty()
+                && auto_continuation_waves < MAX_AUTO_CONTINUATION_WAVES
+                && !state.event_bus.is_cancelled(run_id)
+                && state.event_bus.stall_reason(run_id).is_none()
+            {
+                auto_continuation_waves += 1;
+                accumulated_input_tokens =
+                    accumulated_input_tokens.saturating_add(finished_wave.usage.input_tokens);
+                accumulated_cached_tokens = accumulated_cached_tokens.saturating_add(
+                    finished_wave.usage.cache_read_input_tokens.unwrap_or(0),
+                );
+                accumulated_output_tokens =
+                    accumulated_output_tokens.saturating_add(finished_wave.usage.output_tokens);
+                accumulated_reasoning_tokens = accumulated_reasoning_tokens
+                    .saturating_add(finished_wave.usage.reasoning_tokens.unwrap_or(0));
+                final_resp = None;
+
+                let done_cnt = journal_tool_records
+                    .iter()
+                    .filter(|t| t.get("status").and_then(Value::as_str) == Some("completed"))
+                    .count();
+                state.event_bus.record_progress_update(
+                    run_id,
+                    &format!(
+                        "🔄 已完成阶段波次 #{auto_continuation_waves}（累计 {done_cnt} 项步骤），正在自动压缩衔接下一阶段…"
+                    ),
+                    Some(&format!(
+                        "任务步骤较多，系统已将前 {done_cnt} 项已完成工具与子智能体成果归档至 WAL 检查点，并自动开启第 {} 波次继续构建与收尾。",
+                        auto_continuation_waves + 1
+                    )),
+                    None,
+                    "milestone",
+                    Some("自动续跑"),
+                );
+
+                let trailing_notices = state.deferred_tools.render_trailing_window_notices();
+                let skills_plugins_block =
+                    crate::skills_plugins::render_skills_and_plugins_prompt_context(
+                        &state.workspace_root,
+                    );
+                let active_modality_tags = crate::modality::resolve_effective_modality_tags(
+                    &state.store,
+                    &live_auth.provider_slug,
+                    &active_binding.model_id,
+                );
+                let modality_clause = format!(
+                    "\n<active_model_modality_tags model=\"{}/{}\">{}</active_model_modality_tags>\n",
+                    live_auth.provider_slug,
+                    active_binding.model_id,
+                    active_modality_tags.join(", ")
+                );
+                let body = build_checkpoint_continuation_prompt(
+                    &state.store,
+                    space_id,
+                    conv_id,
+                    cartridge_id,
+                    user_goal,
+                    &json!(journal_tool_records),
+                    &thinking_acc,
+                    &text_acc,
+                    &format!("Automatic multi-wave step continuation (wave #{auto_continuation_waves})"),
+                );
+                let wave_prompt =
+                    format!("{trailing_notices}\n{skills_plugins_block}{modality_clause}{body}");
+
+                let cont_bunny = DirectorBunnyAgent {
+                    laravel_app: laravel_app.clone(),
+                    state: state.clone(),
                     space_id,
                     conversation_id: conv_id.to_string(),
-                    pending_approvals: serde_json::to_value(&pending_approvals).unwrap_or_default(),
-                });
+                    cartridge_id: cartridge_id.to_string(),
+                    policy: policy.clone(),
+                    binding: active_binding.clone(),
+                    auth: live_auth.clone(),
+                    tracker: tracker.clone(),
+                    run_id: run_id.to_string(),
+                };
+                stream = cont_bunny
+                    .prompt(wave_prompt)
+                    .middleware(FormalIncentiveLoopMiddleware {
+                        state: state.clone(),
+                        space_id,
+                        run_id: run_id.to_string(),
+                        tracker: tracker.clone(),
+                        cancelled: cancelled_flag.clone(),
+                        max_total_tokens: 2_400_000,
+                    })
+                    .stream();
+                continue;
             }
-            Event::Finished(resp) => {
-                final_resp = Some(resp);
-            }
-            _ => {}
         }
+        break;
     }
 
     let resp = final_resp.ok_or_else(|| "Stream terminated without final response".to_string())?;
@@ -4310,11 +6016,18 @@ async fn consume_director_stream(
         thinking_acc = resp.reasoning.clone();
     }
 
+    let total_in_tok = accumulated_input_tokens.saturating_add(resp.usage.input_tokens);
+    let total_cached_tok =
+        accumulated_cached_tokens.saturating_add(resp.usage.cache_read_input_tokens.unwrap_or(0));
+    let total_out_tok = accumulated_output_tokens.saturating_add(resp.usage.output_tokens);
+    let total_reason_tok =
+        accumulated_reasoning_tokens.saturating_add(resp.usage.reasoning_tokens.unwrap_or(0));
+
     let _ = state.store.add_conversation_token_usage(
         conv_id,
-        resp.usage.input_tokens,
-        resp.usage.cache_read_input_tokens.unwrap_or(0),
-        resp.usage.output_tokens,
+        total_in_tok,
+        total_cached_tok,
+        total_out_tok,
     );
 
     let mut pending_job_id = None;
@@ -4453,41 +6166,83 @@ async fn consume_director_stream(
     }
 
     let total_reward: f64 = tracker.lock().unwrap().step_rewards.iter().sum();
-    let usage_json = json!({
-        "input_tokens": resp.usage.input_tokens,
-        "cached_input_tokens": resp.usage.cache_read_input_tokens.unwrap_or(0),
-        "uncached_input_tokens": resp.usage.uncached_input_tokens(),
-        "output_tokens": resp.usage.output_tokens,
-        "reasoning_tokens": resp.usage.reasoning_tokens.unwrap_or(0),
-        "steps": resp.steps.len(),
+    let stall_reason_opt = state.event_bus.stall_reason(run_id);
+    let was_cancelled = state.event_bus.is_cancelled(run_id);
+    let is_incomplete_checkpoint = !resp.is_awaiting_approval()
+        && reply_text.trim().is_empty()
+        && (!tool_records.is_empty() || !thinking_acc.trim().is_empty() || was_cancelled);
+
+    let done_tools_cnt = tool_records
+        .iter()
+        .filter(|t| t.get("status").and_then(Value::as_str) == Some("completed"))
+        .count();
+
+    if is_incomplete_checkpoint {
+        if let Some(ref stall_msg) = stall_reason_opt {
+            reply_text = format!(
+                "> ⚡ **{stall_msg}**\n>\n> 已完整保护本轮 **{done_tools_cnt}** 项已完成工具与子智能体阶段成果。点击下方 **「从断点继续执行」** 即可直接复用已完成进度继续组装与渲染。"
+            );
+        } else if was_cancelled {
+            reply_text = format!(
+                "> ⏹️ **任务已按指令暂停（已保存 {done_tools_cnt} 项已完成工具/子智能体检查点）**\n>\n> 点击下方 **「从断点继续执行」** 可随时从当前进度无损恢复。"
+            );
+        } else {
+            reply_text = format!(
+                "> ⚡ **已完成本阶段 {done_tools_cnt} 项工具与子智能体执行（到达单轮步数边界，已保存检查点）**\n>\n> 点击下方 **「从断点继续执行」** 即可继续完成剩余汇总与收尾。"
+            );
+        }
+    }
+
+    let mut usage_json = json!({
+        "input_tokens": total_in_tok,
+        "cached_input_tokens": total_cached_tok,
+        "uncached_input_tokens": total_in_tok.saturating_sub(total_cached_tok),
+        "output_tokens": total_out_tok,
+        "reasoning_tokens": total_reason_tok,
+        "steps": resp.steps.len().max(step_counter),
+        "auto_retries": auto_network_retries,
+        "auto_waves": auto_continuation_waves + 1,
     });
+    if is_incomplete_checkpoint
+        && let Some(obj) = usage_json.as_object_mut()
+    {
+        obj.insert("recoverable".into(), Value::Bool(true));
+        obj.insert("recoverable_run_id".into(), json!(run_id));
+        obj.insert("salvaged_tools".into(), json!(done_tools_cnt));
+        obj.insert(
+            "recovery_kind".into(),
+            json!(if stall_reason_opt.is_some() {
+                "watchdog_checkpoint"
+            } else if was_cancelled {
+                "user_paused"
+            } else {
+                "step_boundary"
+            }),
+        );
+    }
+
     let verifier_val = verifier_report
         .as_ref()
         .and_then(|v| serde_json::to_value(v).ok());
     let approvals_val = serde_json::to_value(&resp.pending_approvals).unwrap_or_else(|_| json!([]));
 
-    let mut timeline_segments = state
-        .event_bus
-        .finalize_and_snapshot_timeline_segments(run_id, !resp.is_awaiting_approval());
-    let has_any_think_seg = timeline_segments
-        .iter()
-        .any(|s| matches!(s, TurnTimelineSegment::Thinking { .. }));
-    if !has_any_think_seg && !thinking_acc.trim().is_empty() {
-        let insert_pos = usize::from(matches!(
-            timeline_segments.first(),
-            Some(TurnTimelineSegment::Plan { .. })
-        ));
-        timeline_segments.insert(
-            insert_pos,
-            TurnTimelineSegment::Thinking {
-                segment_id: "think_0".into(),
-                step_index: 0,
-                text: thinking_acc.clone(),
-                finished: true,
-            },
-        );
-    }
-    let timeline_json = serde_json::to_value(&timeline_segments).unwrap_or_else(|_| json!([]));
+    let raw_timeline_segments = state.event_bus.finalize_and_snapshot_timeline_segments(
+        run_id,
+        !resp.is_awaiting_approval() && !is_incomplete_checkpoint,
+    );
+    let raw_timeline_json =
+        serde_json::to_value(&raw_timeline_segments).unwrap_or_else(|_| json!([]));
+    let timeline_json = StudioStore::synthesize_timeline_from_checkpoint(
+        &thinking_acc,
+        &json!(tool_records),
+        &raw_timeline_json,
+    );
+
+    let effective_regime = if is_incomplete_checkpoint {
+        "InterruptedCheckpoint"
+    } else {
+        regime_label
+    };
 
     let msg_id = state.store.append_studio_message_with_timeline(
         conv_id,
@@ -4495,7 +6250,7 @@ async fn consume_director_stream(
         "assistant",
         "DirectorBunny",
         &active_binding.model_id,
-        regime_label,
+        effective_regime,
         &thinking_acc,
         &reply_text,
         &json!(tool_records),
@@ -4506,6 +6261,28 @@ async fn consume_director_stream(
         &usage_json,
         &timeline_json,
     )?;
+
+    let final_journal_status = if resp.is_awaiting_approval() {
+        "awaiting_approval"
+    } else if is_incomplete_checkpoint {
+        "interrupted"
+    } else {
+        "completed"
+    };
+    let _ = state.store.update_run_journal_checkpoint(
+        run_id,
+        final_journal_status,
+        final_journal_status,
+        resp.steps.len().max(step_counter),
+        &thinking_acc,
+        &reply_text,
+        &json!(journal_tool_records),
+        &json!(subagent_records),
+        &timeline_json,
+        Some(msg_id),
+        stall_reason_opt.as_deref(),
+    );
+    state.store.checkpoint_wal_passive();
 
     state.event_bus.transition_phase(
         run_id,
@@ -4697,4 +6474,273 @@ pub async fn process_colab_approval_decision(
             Err(format!("Colab native Rust dispatcher error: {err}"))
         }
     }
+}
+
+/// Resumes an interrupted / power-loss / network-failed / watchdog-paused run directly from its
+/// durable SQLite WAL checkpoint (`agent_run_journal` or `studio_messages` + `bunny_tasks`),
+/// preserving all already-completed tool & subagent outputs!
+#[allow(clippy::too_many_arguments)]
+pub async fn resume_interrupted_agent_run(
+    laravel_app: Application,
+    state: Arc<StudioRuntimeState>,
+    space_id: i64,
+    conversation_id: &str,
+    target_run_id: Option<&str>,
+    target_message_id: Option<i64>,
+    preallocated_new_run_id: Option<String>,
+) -> Result<OrchestratedTurnOutcome, String> {
+    let journal_opt = match target_run_id.filter(|s| !s.trim().is_empty()) {
+        Some(rid) => state.store.get_run_journal(rid)?,
+        None => state
+            .store
+            .latest_recoverable_run_for_conversation(conversation_id)?,
+    };
+
+    let msg_opt = match target_message_id {
+        Some(mid) => state.store.get_studio_message(mid)?,
+        None => journal_opt
+            .as_ref()
+            .and_then(|j| j.assistant_message_id)
+            .and_then(|mid| state.store.get_studio_message(mid).ok().flatten()),
+    };
+
+    // Resolve original user request, saved tool outputs, thinking & partial text from journal or message
+    let all_msgs = state
+        .store
+        .list_studio_messages(conversation_id, false)
+        .unwrap_or_default();
+    let fallback_user_goal = if let Some(ref m) = msg_opt {
+        all_msgs
+            .iter()
+            .rev()
+            .find(|x| x.id < m.id && x.role == "user")
+            .map(|x| x.content_text.clone())
+    } else {
+        all_msgs
+            .iter()
+            .rev()
+            .find(|x| x.role == "user")
+            .map(|x| x.content_text.clone())
+    }
+    .unwrap_or_default();
+
+    let (cartridge_id, _) = state.store.get_space_script_and_cartridge(space_id)?;
+
+    let (orig_goal, saved_tools, saved_think, saved_partial, reason_tag, prev_run_id_opt) =
+        if let Some(j) = journal_opt {
+            (
+                if j.user_prompt.trim().is_empty() {
+                    fallback_user_goal
+                } else {
+                    j.user_prompt
+                },
+                j.tool_calls,
+                j.thinking_text,
+                j.partial_text,
+                j.last_error
+                    .unwrap_or_else(|| format!("WAL checkpoint status={}", j.status)),
+                Some(j.run_id),
+            )
+        } else if let Some(m) = msg_opt {
+            (
+                fallback_user_goal,
+                m.tool_calls,
+                m.thinking_text,
+                String::new(),
+                "Interrupted assistant turn recovery".to_string(),
+                None,
+            )
+        } else {
+            return Err("当前对话未找到可续跑的断点检查点记录".into());
+        };
+
+    if orig_goal.trim().is_empty() {
+        return Err("未能定位原始用户需求文本，请直接发送补充指令继续".into());
+    }
+
+    let new_run_id = preallocated_new_run_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("resume_{}", &Uuid::new_v4().simple().to_string()[..10]));
+
+    let (cancelled, _notes, _guard) = state.event_bus.register_run_with_lifecycle(
+        &new_run_id,
+        space_id,
+        conversation_id,
+        "resolving",
+        "CheckpointResume",
+        RunStatePhase::Planning,
+    );
+
+    let policy = state.store.get_routing_policy(space_id)?;
+    let (desired_bind, lock_upgraded) = policy.resolve_binding_for_role(
+        "director_coordinator",
+        &[CapabilityTag::SpatialAesthetics],
+    );
+    let (live_auth, active_binding) = resolve_live_provider_for_role(
+        &state.store,
+        &desired_bind,
+        true,
+        policy.aesthetic_protection_lock,
+    )?
+    .ok_or_else(|| "尚未连接可用模型凭据，请先在「模型设置」中授权或配置 API Key。".to_string())?;
+
+    state.event_bus.update_run_metadata(
+        &new_run_id,
+        &active_binding.model_id,
+        "CheckpointResume",
+    );
+    state.event_bus.spawn_heartbeat_for_run(&new_run_id);
+    state.event_bus.emit(StudioSseEvent::RunStarted {
+        run_id: new_run_id.clone(),
+        space_id,
+        conversation_id: conversation_id.to_string(),
+        regime_used: "CheckpointResume".into(),
+        model_used: active_binding.model_id.clone(),
+        aesthetic_lock_applied: policy.aesthetic_protection_lock || lock_upgraded,
+    });
+    state.event_bus.record_progress_update(
+        &new_run_id,
+        "⚡ 已加载 WAL 检查点成果，正在从中断步骤继续执行…",
+        Some("已恢复先前已完成的子智能体与工具结果，跳过重复计算直接进入后续汇总与构建阶段。"),
+        None,
+        "milestone",
+        Some("断点续跑"),
+    );
+
+    // Mark the previous interrupted journal row as superseded so it won't re-trigger
+    if let Some(old_rid) = prev_run_id_opt {
+        let _ = state.store.update_run_journal_checkpoint(
+            &old_rid,
+            "completed",
+            "resumed_by_new_run",
+            0,
+            &saved_think,
+            &saved_partial,
+            &saved_tools,
+            &json!([]),
+            &json!([]),
+            target_message_id,
+            Some(&format!("Resumed by {new_run_id}")),
+        );
+    }
+
+    let _ = state.store.upsert_run_journal(&AgentRunJournalRecord {
+        run_id: new_run_id.clone(),
+        space_id,
+        conversation_id: conversation_id.to_string(),
+        cartridge_id: cartridge_id.clone(),
+        user_message_id: None,
+        assistant_message_id: None,
+        user_prompt: orig_goal.clone(),
+        provider_slug: live_auth.provider_slug.clone(),
+        model_used: active_binding.model_id.clone(),
+        regime_used: "CheckpointResume".into(),
+        status: "running".into(),
+        phase: "planning".into(),
+        step_index: 0,
+        thinking_text: String::new(),
+        partial_text: String::new(),
+        tool_calls: json!([]),
+        subagent_runs: json!([]),
+        timeline_segments: json!([]),
+        last_error: None,
+        retry_count: 1,
+        started_at: "now".into(),
+        updated_at: "now".into(),
+    });
+
+    let trailing_notices = state.deferred_tools.render_trailing_window_notices();
+    let skills_plugins_block =
+        crate::skills_plugins::render_skills_and_plugins_prompt_context(&state.workspace_root);
+    let active_modality_tags = crate::modality::resolve_effective_modality_tags(
+        &state.store,
+        &live_auth.provider_slug,
+        &active_binding.model_id,
+    );
+    let modality_clause = format!(
+        "\n<active_model_modality_tags model=\"{}/{}\">{}</active_model_modality_tags>\n",
+        live_auth.provider_slug,
+        active_binding.model_id,
+        active_modality_tags.join(", ")
+    );
+    let continuation_body = build_checkpoint_continuation_prompt(
+        &state.store,
+        space_id,
+        conversation_id,
+        &cartridge_id,
+        &orig_goal,
+        &saved_tools,
+        &saved_think,
+        &saved_partial,
+        &reason_tag,
+    );
+    let full_resume_prompt =
+        format!("{trailing_notices}\n{skills_plugins_block}{modality_clause}{continuation_body}");
+
+    let prior_history = build_prior_history_messages(&state.store, conversation_id, 10);
+    let epoch_before = state
+        .store
+        .get_space(space_id)
+        .map(|s| s.topo_epoch)
+        .unwrap_or(1);
+    let tracker = Arc::new(Mutex::new(TrajectoryIncentiveTracker::new(
+        IncentivePolicyConfig {
+            stall_window_steps: policy.stall_window_steps,
+            enable_tier3_speculative_fork: policy.enable_tier3_speculative_fork,
+            speculative_fork_branches: policy.speculative_fork_branches,
+            ..Default::default()
+        },
+        0.0,
+    )));
+
+    let bunny = DirectorBunnyAgent {
+        laravel_app: laravel_app.clone(),
+        state: state.clone(),
+        space_id,
+        conversation_id: conversation_id.to_string(),
+        cartridge_id: cartridge_id.clone(),
+        policy: policy.clone(),
+        binding: active_binding.clone(),
+        auth: live_auth.clone(),
+        tracker: tracker.clone(),
+        run_id: new_run_id.clone(),
+    };
+
+    let mut builder = bunny
+        .prompt(full_resume_prompt.clone())
+        .middleware(FormalIncentiveLoopMiddleware {
+            state: state.clone(),
+            space_id,
+            run_id: new_run_id.clone(),
+            tracker: tracker.clone(),
+            cancelled: cancelled.clone(),
+            max_total_tokens: 2_400_000,
+        });
+    if prior_history.len() > 2 {
+        builder = builder.messages(prior_history[..prior_history.len().saturating_sub(2)].to_vec());
+    }
+
+    let outcome = consume_director_stream(
+        builder.stream(),
+        &laravel_app,
+        &state,
+        space_id,
+        conversation_id,
+        &cartridge_id,
+        &orig_goal,
+        Some(full_resume_prompt.as_str()),
+        &new_run_id,
+        &cancelled,
+        "CheckpointResume",
+        &active_binding,
+        &live_auth,
+        &policy,
+        lock_upgraded,
+        &tracker,
+        epoch_before,
+    )
+    .await;
+
+    state.event_bus.unregister_run(&new_run_id);
+    outcome
 }

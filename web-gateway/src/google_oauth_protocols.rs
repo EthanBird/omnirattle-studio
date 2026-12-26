@@ -2873,6 +2873,79 @@ impl CodeAssistSseState {
     }
 }
 
+const ANTIGRAVITY_PRIMARY_ENDPOINT: &str = "https://daily-cloudcode-pa.googleapis.com";
+const ANTIGRAVITY_FALLBACK_ENDPOINT: &str = "https://cloudcode-pa.googleapis.com";
+
+pub fn alternate_antigravity_endpoint(current: &str) -> &'static str {
+    if current.contains("daily-cloudcode-pa.googleapis.com") {
+        ANTIGRAVITY_FALLBACK_ENDPOINT
+    } else {
+        ANTIGRAVITY_PRIMARY_ENDPOINT
+    }
+}
+
+/// Determines whether a Google Cloud Code / Interactions HTTP error is transient and safe to retry.
+pub fn is_retryable_google_http_status(status: u16, err_body: &str) -> bool {
+    match status {
+        408 | 425 | 500 | 502 | 503 | 504 | 529 => true,
+        429 => {
+            let low = err_body.to_ascii_lowercase();
+            // Do not spin on hard monthly/daily quota depletion with long resets; DO retry short RPM/burst throttles!
+            let hard_exhausted = low.contains("monthly")
+                || low.contains("billing")
+                || low.contains("plan quota exhausted")
+                || low.contains("per_day");
+            if hard_exhausted {
+                return false;
+            }
+            if let Some(explicit_ms) = extract_google_rpc_retry_delay_ms(err_body) {
+                return explicit_ms <= 25_000;
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn extract_google_rpc_retry_delay_ms(err_body: &str) -> Option<u64> {
+    let parsed: Value = serde_json::from_str(err_body).ok()?;
+    let details = parsed
+        .pointer("/error/details")
+        .and_then(Value::as_array)?;
+    for item in details {
+        if let Some(delay_str) = item.get("retryDelay").and_then(Value::as_str) {
+            let trimmed = delay_str.trim().trim_end_matches('s');
+            if let Ok(secs) = trimmed.parse::<f64>()
+                && secs >= 0.0
+            {
+                return Some((secs * 1000.0).round() as u64);
+            }
+        }
+    }
+    None
+}
+
+/// Computes retry backoff delay in milliseconds honoring HTTP `Retry-After` or Google RPC `RetryInfo`,
+/// falling back to capped exponential backoff with deterministic pseudo-jitter.
+pub fn compute_google_retry_delay_ms(
+    attempt: usize,
+    retry_after_header: Option<&str>,
+    err_body: &str,
+) -> u64 {
+    if let Some(ra) = retry_after_header
+        && let Ok(secs) = ra.trim().parse::<f64>()
+        && secs > 0.0
+    {
+        return ((secs * 1000.0).round() as u64).clamp(400, 18_000);
+    }
+    if let Some(rpc_ms) = extract_google_rpc_retry_delay_ms(err_body) {
+        return rpc_ms.clamp(400, 18_000);
+    }
+    let base = 900u64.saturating_mul(1u64 << attempt.min(4));
+    let jitter = (now_unix_secs().unsigned_abs() % 350) + (attempt as u64 * 110);
+    (base + jitter).min(12_000)
+}
+
 impl TextProvider for GoogleCodeAssistTextProvider {
     async fn stream_step(&self, request: &StepRequest) -> laravel::Result<StepStream> {
         let wire_model = effective_antigravity_model(&request.model);
@@ -2880,14 +2953,16 @@ impl TextProvider for GoogleCodeAssistTextProvider {
             .resolve_fresh_token_and_project(false)
             .await
             .map_err(laravel::Error::msg)?;
-        let endpoint = self.endpoint();
-        let url = format!("{endpoint}/v1internal:streamGenerateContent?alt=sse");
+        let mut active_endpoint = self.endpoint();
 
         let mut thinking_mode = CodeAssistThinkingMode::Full;
         let mut history_mode = ToolHistoryEncoding::NativeSigned;
         let mut refreshed_on_401 = false;
+        let mut transient_attempt = 0usize;
+        const MAX_TRANSIENT_RETRIES: usize = 3;
 
         let resp = loop {
+            let url = format!("{active_endpoint}/v1internal:streamGenerateContent?alt=sse");
             let project_id = project_opt
                 .as_deref()
                 .filter(|s| !s.is_empty())
@@ -2900,7 +2975,7 @@ impl TextProvider for GoogleCodeAssistTextProvider {
                 history_mode,
             );
 
-            let http_res = shared_google_stream_client()
+            let send_res = shared_google_stream_client()
                 .post(&url)
                 .bearer_auth(token.trim())
                 .header(reqwest::header::USER_AGENT, antigravity_user_agent())
@@ -2909,14 +2984,36 @@ impl TextProvider for GoogleCodeAssistTextProvider {
                 .header(reqwest::header::ACCEPT, "text/event-stream")
                 .json(&payload)
                 .send()
-                .await
-                .map_err(|e| laravel::Error::msg(format!("Antigravity HTTP request failed: {e}")))?;
+                .await;
+
+            let http_res = match send_res {
+                Ok(r) => r,
+                Err(net_err) => {
+                    if transient_attempt < MAX_TRANSIENT_RETRIES {
+                        let delay_ms = compute_google_retry_delay_ms(transient_attempt, None, "");
+                        transient_attempt += 1;
+                        active_endpoint = alternate_antigravity_endpoint(&active_endpoint).to_string();
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        continue;
+                    }
+                    return Err(laravel::Error::msg(format!(
+                        "Antigravity HTTP transport failed after {} retries: {}",
+                        transient_attempt,
+                        crate::jcode_providers::format_transport_error_chain(&net_err)
+                    )));
+                }
+            };
 
             let status = http_res.status();
             if status.is_success() {
                 break http_res;
             }
 
+            let retry_after_hdr = http_res
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .map(ToOwned::to_owned);
             let err_body = http_res.text().await.unwrap_or_default();
             if status.as_u16() == 401 && !refreshed_on_401 {
                 refreshed_on_401 = true;
@@ -2943,6 +3040,21 @@ impl TextProvider for GoogleCodeAssistTextProvider {
                     continue;
                 }
             }
+            if is_retryable_google_http_status(status.as_u16(), &err_body)
+                && transient_attempt < MAX_TRANSIENT_RETRIES
+            {
+                let delay_ms = compute_google_retry_delay_ms(
+                    transient_attempt,
+                    retry_after_hdr.as_deref(),
+                    &err_body,
+                );
+                transient_attempt += 1;
+                if status.is_server_error() {
+                    active_endpoint = alternate_antigravity_endpoint(&active_endpoint).to_string();
+                }
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                continue;
+            }
 
             let excerpt: String = err_body.chars().take(420).collect();
             return Err(laravel::Error::msg(format!(
@@ -2950,49 +3062,36 @@ impl TextProvider for GoogleCodeAssistTextProvider {
             )));
         };
 
-        let sse_state =
-            CodeAssistSseState::new(self.auth.provider_slug.clone(), request.model.clone());
-        let byte_stream = resp.bytes_stream();
+        let provider_clone = self.clone();
+        let req_clone = request.clone();
+        let wire_model_clone = wire_model.clone();
+        let chosen_project = project_opt
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_FALLBACK_PROJECT_ID)
+            .to_string();
+        let (tx, rx) = tokio::sync::mpsc::channel::<laravel::Result<StepEvent>>(96);
 
-        let stream = futures_util::stream::unfold(
-            (
-                byte_stream,
-                Vec::<u8>::new(),
-                Vec::<String>::new(),
-                sse_state,
-                0usize,
-                Vec::<laravel::Result<StepEvent>>::new(),
-                false,
-            ),
-            |(
-                mut bytes_in,
-                mut raw_buf,
-                mut event_lines,
-                mut state,
-                mut call_seq,
-                mut out_queue,
-                done,
-            )| async move {
-                loop {
-                    if !out_queue.is_empty() {
-                        return Some((
-                            out_queue.remove(0),
-                            (
-                                bytes_in,
-                                raw_buf,
-                                event_lines,
-                                state,
-                                call_seq,
-                                out_queue,
-                                done,
-                            ),
-                        ));
-                    }
-                    if done {
-                        return None;
-                    }
-                    match bytes_in.next().await {
-                        Some(Ok(chunk)) => {
+        tokio::spawn(async move {
+            let mut current_resp = resp;
+            let mut midstream_replays = 0usize;
+            let mut endpoint_for_replay = active_endpoint;
+
+            loop {
+                let mut state = CodeAssistSseState::new(
+                    provider_clone.auth.provider_slug.clone(),
+                    req_clone.model.clone(),
+                );
+                let mut byte_stream = current_resp.bytes_stream();
+                let mut raw_buf = Vec::<u8>::new();
+                let mut event_lines = Vec::<String>::new();
+                let mut call_seq = 0usize;
+                let mut out_queue = Vec::<laravel::Result<StepEvent>>::new();
+                let mut transport_err: Option<String> = None;
+
+                while let Some(chunk_res) = byte_stream.next().await {
+                    match chunk_res {
+                        Ok(chunk) => {
                             raw_buf.extend_from_slice(&chunk);
                             while let Some(nl) = raw_buf.iter().position(|&b| b == b'\n') {
                                 let line = String::from_utf8_lossy(&raw_buf[..nl])
@@ -3017,94 +3116,128 @@ impl TextProvider for GoogleCodeAssistTextProvider {
                                         .push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
                                 }
                             }
+                            for ev in out_queue.drain(..) {
+                                if tx.send(ev).await.is_err() {
+                                    return;
+                                }
+                            }
+                            if state.finished {
+                                return;
+                            }
                         }
-                        Some(Err(e)) => {
-                            if !raw_buf.is_empty() {
-                                let tail = String::from_utf8_lossy(&raw_buf).into_owned();
-                                raw_buf.clear();
-                                for l in tail.lines() {
-                                    if let Some(rest) =
-                                        l.trim_end_matches('\r').strip_prefix("data:")
-                                    {
-                                        event_lines.push(
-                                            rest.strip_prefix(' ').unwrap_or(rest).to_string(),
-                                        );
-                                    }
-                                }
-                            }
-                            if !event_lines.is_empty() {
-                                let joined = event_lines.join("\n");
-                                event_lines.clear();
-                                let trimmed = joined.trim();
-                                if !trimmed.is_empty() && trimmed != "[DONE]" {
-                                    state.process_frame(trimmed, &mut call_seq, &mut out_queue);
-                                }
-                            }
-                            if !state.tool_calls.is_empty() || !state.text_acc.trim().is_empty() {
-                                state.emit_finish(&mut out_queue);
-                                continue;
-                            }
-                            return Some((
-                                Err(laravel::Error::msg(format!(
-                                    "Antigravity SSE transport error: {}",
-                                    crate::jcode_providers::format_transport_error_chain(&e)
-                                ))),
-                                (
-                                    bytes_in,
-                                    raw_buf,
-                                    event_lines,
-                                    state,
-                                    call_seq,
-                                    out_queue,
-                                    true,
-                                ),
-                            ));
-                        }
-                        None => {
-                            if !raw_buf.is_empty() {
-                                let tail = String::from_utf8_lossy(&raw_buf).into_owned();
-                                raw_buf.clear();
-                                for l in tail.lines() {
-                                    if let Some(rest) =
-                                        l.trim_end_matches('\r').strip_prefix("data:")
-                                    {
-                                        event_lines.push(
-                                            rest.strip_prefix(' ').unwrap_or(rest).to_string(),
-                                        );
-                                    }
-                                }
-                            }
-                            if !event_lines.is_empty() {
-                                let joined = event_lines.join("\n");
-                                event_lines.clear();
-                                let trimmed = joined.trim();
-                                if !trimmed.is_empty() && trimmed != "[DONE]" {
-                                    state.process_frame(trimmed, &mut call_seq, &mut out_queue);
-                                }
-                            }
-                            state.emit_finish(&mut out_queue);
-                            return if !out_queue.is_empty() {
-                                Some((
-                                    out_queue.remove(0),
-                                    (
-                                        bytes_in,
-                                        raw_buf,
-                                        event_lines,
-                                        state,
-                                        call_seq,
-                                        out_queue,
-                                        true,
-                                    ),
-                                ))
-                            } else {
-                                None
-                            };
+                        Err(e) => {
+                            transport_err =
+                                Some(crate::jcode_providers::format_transport_error_chain(&e));
+                            break;
                         }
                     }
                 }
-            },
-        );
 
+                // Drain any residual lines in buffer before deciding salvage vs replay
+                if !raw_buf.is_empty() {
+                    let tail = String::from_utf8_lossy(&raw_buf).into_owned();
+                    raw_buf.clear();
+                    for l in tail.lines() {
+                        if let Some(rest) = l.trim_end_matches('\r').strip_prefix("data:") {
+                            event_lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
+                        }
+                    }
+                }
+                if !event_lines.is_empty() {
+                    let joined = event_lines.join("\n");
+                    event_lines.clear();
+                    let trimmed = joined.trim();
+                    if !trimmed.is_empty() && trimmed != "[DONE]" {
+                        state.process_frame(trimmed, &mut call_seq, &mut out_queue);
+                    }
+                }
+                for ev in out_queue.drain(..) {
+                    if tx.send(ev).await.is_err() {
+                        return;
+                    }
+                }
+                if state.finished {
+                    return;
+                }
+
+                if let Some(err_str) = transport_err {
+                    // 1. If valid tool calls or deliverable text already arrived, salvage cleanly!
+                    if !state.tool_calls.is_empty() || !state.text_acc.trim().is_empty() {
+                        state.emit_finish(&mut out_queue);
+                        for ev in out_queue {
+                            let _ = tx.send(ev).await;
+                        }
+                        return;
+                    }
+                    // 2. If TCP/TLS reset occurred BEFORE any text/tool output (e.g. early stream setup
+                    //    or reasoning tokens), close any open reasoning block and transparently replay!
+                    if midstream_replays < 2 {
+                        let delay_ms = compute_google_retry_delay_ms(midstream_replays, None, "");
+                        midstream_replays += 1;
+                        state.close_open_blocks(&mut out_queue);
+                        for ev in out_queue.drain(..) {
+                            if tx.send(ev).await.is_err() {
+                                return;
+                            }
+                        }
+                        endpoint_for_replay =
+                            alternate_antigravity_endpoint(&endpoint_for_replay).to_string();
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+
+                        let replay_url = format!(
+                            "{endpoint_for_replay}/v1internal:streamGenerateContent?alt=sse"
+                        );
+                        let replay_payload = provider_clone.build_code_assist_payload(
+                            &req_clone,
+                            &wire_model_clone,
+                            &chosen_project,
+                            thinking_mode,
+                            history_mode,
+                        );
+                        if let Ok((fresh_tok, _)) =
+                            provider_clone.resolve_fresh_token_and_project(false).await
+                            && let Ok(next_resp) = shared_google_stream_client()
+                                .post(&replay_url)
+                                .bearer_auth(fresh_tok.trim())
+                                .header(reqwest::header::USER_AGENT, antigravity_user_agent())
+                                .header("x-goog-api-client", ANTIGRAVITY_API_CLIENT_HEADER)
+                                .header("client-metadata", ANTIGRAVITY_CLIENT_METADATA_HEADER)
+                                .header(reqwest::header::ACCEPT, "text/event-stream")
+                                .json(&replay_payload)
+                                .send()
+                                .await
+                            && next_resp.status().is_success()
+                        {
+                            current_resp = next_resp;
+                            continue;
+                        }
+                    }
+
+                    state.close_open_blocks(&mut out_queue);
+                    for ev in out_queue {
+                        let _ = tx.send(ev).await;
+                    }
+                    let _ = tx
+                        .send(Err(laravel::Error::msg(format!(
+                            "Antigravity SSE transport error: {err_str}"
+                        ))))
+                        .await;
+                    return;
+                }
+
+                state.emit_finish(&mut out_queue);
+                for ev in out_queue {
+                    if tx.send(ev).await.is_err() {
+                        return;
+                    }
+                }
+                return;
+            }
+        });
+
+        let stream = futures_util::stream::unfold(rx, |mut r| async move {
+            r.recv().await.map(|item| (item, r))
+        });
         Ok(Box::pin(stream))
     }
 }
@@ -3972,19 +4105,34 @@ impl TextProvider for GoogleAiPlanInteractionsProvider {
         // - 503 / 504 -> 2 retries with 2s then 4s backoff
         let mut refreshed_401 = false;
         let mut transient_attempt = 0usize;
+        const MAX_INTERACTIONS_RETRIES: usize = 3;
 
         let resp = loop {
-            let http_res = shared_google_stream_client()
+            let send_res = shared_google_stream_client()
                 .post(&url)
                 .bearer_auth(token.trim())
                 .header(reqwest::header::USER_AGENT, GOOGLE_AI_PLAN_ATTRIBUTION_UA)
                 .header(reqwest::header::ACCEPT, "text/event-stream")
                 .json(&payload)
                 .send()
-                .await
-                .map_err(|e| {
-                    laravel::Error::msg(format!("Google AI Plan HTTP request failed: {e}"))
-                })?;
+                .await;
+
+            let http_res = match send_res {
+                Ok(r) => r,
+                Err(net_err) => {
+                    if transient_attempt < MAX_INTERACTIONS_RETRIES {
+                        let delay_ms = compute_google_retry_delay_ms(transient_attempt, None, "");
+                        transient_attempt += 1;
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        continue;
+                    }
+                    return Err(laravel::Error::msg(format!(
+                        "Google AI Plan HTTP transport failed after {} retries: {}",
+                        transient_attempt,
+                        crate::jcode_providers::format_transport_error_chain(&net_err)
+                    )));
+                }
+            };
 
             let status = http_res.status().as_u16();
             if (200..300).contains(&status) {
@@ -3998,14 +4146,25 @@ impl TextProvider for GoogleAiPlanInteractionsProvider {
                     .map_err(laravel::Error::msg)?;
                 continue;
             }
-            if matches!(status, 503 | 504) && transient_attempt < 2 {
-                let delay_ms = 2000u64 * (1u64 << transient_attempt);
+            let retry_after_hdr = http_res
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .map(ToOwned::to_owned);
+            let err_body = http_res.text().await.unwrap_or_default();
+            if is_retryable_google_http_status(status, &err_body)
+                && transient_attempt < MAX_INTERACTIONS_RETRIES
+            {
+                let delay_ms = compute_google_retry_delay_ms(
+                    transient_attempt,
+                    retry_after_hdr.as_deref(),
+                    &err_body,
+                );
                 transient_attempt += 1;
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                 continue;
             }
 
-            let err_body = http_res.text().await.unwrap_or_default();
             return Err(laravel::Error::msg(describe_google_ai_plan_http_error(
                 status, &err_body,
             )));
@@ -4482,5 +4641,28 @@ mod tests {
         assert_eq!(gplan_resp.usage.reasoning_tokens, Some(9));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_google_retry_classification_backoff_and_endpoint_failover() {
+        assert_eq!(
+            alternate_antigravity_endpoint("https://daily-cloudcode-pa.googleapis.com"),
+            "https://cloudcode-pa.googleapis.com"
+        );
+        assert_eq!(
+            alternate_antigravity_endpoint("https://cloudcode-pa.googleapis.com"),
+            "https://daily-cloudcode-pa.googleapis.com"
+        );
+
+        assert!(is_retryable_google_http_status(503, "Service Unavailable"));
+        assert!(is_retryable_google_http_status(504, "Gateway Timeout"));
+        let burst_429 = r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"retryDelay":"2.5s"}]}}"#;
+        assert!(is_retryable_google_http_status(429, burst_429));
+        assert_eq!(compute_google_retry_delay_ms(0, None, burst_429), 2500);
+        assert_eq!(compute_google_retry_delay_ms(0, Some("4"), ""), 4000);
+
+        let monthly_exhausted = r#"{"error":{"code":429,"message":"Google AI plan monthly quota exhausted"}}"#;
+        assert!(!is_retryable_google_http_status(429, monthly_exhausted));
+        assert!(!is_retryable_google_http_status(401, "Unauthorized"));
     }
 }

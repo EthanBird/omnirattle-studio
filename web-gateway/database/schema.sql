@@ -105,6 +105,9 @@ CREATE TABLE IF NOT EXISTS bunny_tasks (
     verifier_score REAL,
     certificate_hash TEXT,
     report_excerpt TEXT,
+    full_report_text TEXT NOT NULL DEFAULT '',
+    tool_steps_json TEXT NOT NULL DEFAULT '[]',
+    parent_run_id TEXT,
     delivery_seq INTEGER NOT NULL DEFAULT 0,
     delivered_watermark INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -200,3 +203,54 @@ CREATE TABLE IF NOT EXISTS colab_render_jobs (
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     finished_at TEXT
 );
+
+CREATE TABLE IF NOT EXISTS agent_run_journal (
+    run_id TEXT PRIMARY KEY,
+    space_id INTEGER NOT NULL REFERENCES bunny_spaces(id) ON DELETE CASCADE,
+    conversation_id TEXT NOT NULL REFERENCES studio_conversations(id) ON DELETE CASCADE,
+    cartridge_id TEXT NOT NULL DEFAULT '3d-studio',
+    user_message_id INTEGER,
+    assistant_message_id INTEGER,
+    user_prompt TEXT NOT NULL DEFAULT '',
+    provider_slug TEXT NOT NULL DEFAULT '',
+    model_used TEXT NOT NULL DEFAULT '',
+    regime_used TEXT NOT NULL DEFAULT 'Auto',
+    status TEXT NOT NULL DEFAULT 'running',
+    phase TEXT NOT NULL DEFAULT 'planning',
+    step_index INTEGER NOT NULL DEFAULT 0,
+    thinking_text TEXT NOT NULL DEFAULT '',
+    partial_text TEXT NOT NULL DEFAULT '',
+    tool_calls_json TEXT NOT NULL DEFAULT '[]',
+    subagent_runs_json TEXT NOT NULL DEFAULT '[]',
+    timeline_segments_json TEXT NOT NULL DEFAULT '[]',
+    last_error TEXT,
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    started_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_agent_run_journal_conv_status
+    ON agent_run_journal(conversation_id, status, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS printer_connections (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    brand TEXT NOT NULL DEFAULT 'Bambu Lab',
+    model_code TEXT NOT NULL DEFAULT 'P2S',
+    host_ip TEXT NOT NULL,
+    serial_number TEXT NOT NULL,
+    encrypted_access_code BLOB NOT NULL,
+    mqtt_port INTEGER NOT NULL DEFAULT 8883,
+    ftps_port INTEGER NOT NULL DEFAULT 990,
+    build_x_mm REAL NOT NULL DEFAULT 256.0,
+    build_y_mm REAL NOT NULL DEFAULT 256.0,
+    build_z_mm REAL NOT NULL DEFAULT 256.0,
+    nozzle_mm REAL NOT NULL DEFAULT 0.4,
+    bed_type TEXT NOT NULL DEFAULT 'Textured PEI Plate',
+    has_ams INTEGER NOT NULL DEFAULT 1,
+    slicer_cli_path TEXT,
+    is_default INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+

@@ -1,6 +1,8 @@
 //! OmniRattle v3.0 Cross-Platform Web Gateway & Multi-Agent Control Plane (Built on Laravel Rust 0.5).
 
 pub mod agents;
+pub mod assembly_print;
+pub mod bambu_printer;
 pub mod codex_provider;
 pub mod embedded;
 pub mod fastcolab_bridge;
@@ -13,15 +15,17 @@ pub mod rattle_colab;
 pub mod routing;
 pub mod runtime_bus;
 pub mod skills_plugins;
+pub mod spatial_probe;
 pub mod store;
 pub mod token_layer;
 pub mod vault;
 pub mod web_intel;
+pub mod workspace_sandbox;
 
 use agents::{
     StudioRuntimeState, cache_busted_artifact_url, default_workspace_root,
     execute_btw_side_question, execute_streaming_agent_turn_with_run_id,
-    process_colab_approval_decision, resume_paused_tool_approval,
+    process_colab_approval_decision, resume_interrupted_agent_run, resume_paused_tool_approval,
     run_independent_multimodal_verifier,
 };
 use codex_provider::build_provider_target_with_bus;
@@ -282,6 +286,32 @@ async fn build_space_view(
         .list_space_revisions(actual_id, 20)
         .unwrap_or_default();
 
+    let assembly_manifest = if cart_id == "3d-studio" {
+        let parsed_parts: Vec<omnirattle_cartridge_3d::BobPartReport> =
+            serde_json::from_value(part_reports.clone()).unwrap_or_default();
+        serde_json::to_value(assembly_print::synthesize_assembly_manifest(
+            &ctx.runtime.workspace_root,
+            actual_id,
+            &script,
+            &parsed_parts,
+        ))
+        .unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
+
+    let last_print_layout = if cart_id == "3d-studio" {
+        let layout_file = workspace_sandbox::space_workspace_dir(&ctx.runtime.workspace_root, actual_id)
+            .join("plates")
+            .join("last_print_layout.json");
+        std::fs::read_to_string(layout_file)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
+
     json!({
         "space_id": actual_id,
         "slug": space_rec.slug,
@@ -298,6 +328,9 @@ async fn build_space_view(
         "human_anchors": space_rec.human_anchors_json,
         "compact_observation": compact_obs,
         "parts": part_reports,
+        "assembly_manifest": assembly_manifest,
+        "last_print_layout": last_print_layout,
+        "spatial_probes": spatial_probe::load_saved_probe_gallery(&ctx.runtime.workspace_root, actual_id),
         "warnings": warnings,
         "potential_score": potential_score,
         "watertight_ok": watertight_ok,
@@ -397,6 +430,9 @@ pub fn build_axum_router(ctx: Arc<GatewaySharedContext>) -> AxumRouter {
         .route("/api/studio/render-local-video", post(api_render_local_video))
         .route("/api/studio/contact-sheet", post(api_render_contact_sheet))
         .route("/api/studio/filmstrip", post(api_render_filmstrip))
+        .route("/api/studio/spatial-diagnose", post(api_spatial_diagnose))
+        .route("/api/studio/spatial-probe", post(api_spatial_probe))
+        .route("/api/studio/spatial-probes", get(api_list_spatial_probes))
         .route("/api/studio/export-cad", post(api_export_cad))
         .route("/api/studio/verify", post(api_run_verifier))
         .route("/api/studio/miniapps/instantiate", post(api_miniapp_instantiate))
@@ -404,6 +440,7 @@ pub fn build_axum_router(ctx: Arc<GatewaySharedContext>) -> AxumRouter {
         // Real-Time Multi-Agent Loop, Active Run State Machine, Approvals, Steering, `/btw`, `/compact` & Swarm Tasks
         .route("/api/agent/run", post(api_agent_run))
         .route("/api/agent/runs/active", get(api_agent_active_runs))
+        .route("/api/agent/runs/resume", post(api_agent_resume_run))
         .route("/api/agent/approve-tool", post(api_agent_approve_tool))
         .route("/api/agent/steer", post(api_agent_steer))
         .route("/api/agent/btw", post(api_agent_btw))
@@ -419,6 +456,26 @@ pub fn build_axum_router(ctx: Arc<GatewaySharedContext>) -> AxumRouter {
         .route("/api/rattle/verify", post(api_rattle_verify))
         .route("/api/rattle/lease", get(api_rattle_lease_status))
         .route("/api/rattle/release", post(api_rattle_release_lease))
+        // Zero-Shell Project Workspace VFS, Native 3D/Data File Analyzer & Embedded TypeScript + `math3d` Runner
+        .route("/api/workspace/files", get(api_workspace_list_files))
+        .route("/api/workspace/file", get(api_workspace_read_file))
+        .route("/api/workspace/file/write", post(api_workspace_write_file))
+        .route("/api/workspace/file/delete", post(api_workspace_delete_file))
+        .route("/api/workspace/file/analyze", post(api_workspace_analyze_file))
+        .route("/api/workspace/run-code", post(api_workspace_run_code))
+        .route("/api/workspace/eval-target", post(api_workspace_eval_target))
+        // Assembly Part Decomposition, Real-Time Exploded View, 3D Printing Build Plates (`.3mf`), Slicer CLI & Bambu Lab P2S Direct LAN Control
+        .route("/api/print3d/manifest", get(api_print3d_get_manifest).post(api_print3d_save_manifest))
+        .route("/api/print3d/decompose", post(api_print3d_decompose_parts))
+        .route("/api/print3d/layout", post(api_print3d_layout_plates))
+        .route("/api/print3d/slicers", get(api_print3d_detect_slicers))
+        .route("/api/print3d/slice", post(api_print3d_run_slicer))
+        .route("/api/print3d/printers", get(api_print3d_list_printers).post(api_print3d_save_printer))
+        .route("/api/print3d/printers/delete", post(api_print3d_delete_printer))
+        .route("/api/print3d/printers/discover", post(api_print3d_discover_printers))
+        .route("/api/print3d/printers/status", get(api_print3d_printer_status))
+        .route("/api/print3d/printers/control", post(api_print3d_printer_control))
+        .route("/api/print3d/printers/dispatch", post(api_print3d_printer_dispatch))
         // Skills (`SKILL.md`) & Hot-Pluggable Plugin Manager (GitHub / URL / Featured Catalog)
         .route("/api/extensions/catalog", get(api_extensions_catalog))
         .route("/api/skills/detail", get(api_skill_detail))
@@ -1233,8 +1290,8 @@ async fn api_render_contact_sheet(
             input.space_id as u64,
             &code,
             &ctx.runtime.artifacts_dir,
-            input.panel_px.unwrap_or(300),
-            input.spp.unwrap_or(12),
+            input.panel_px.unwrap_or(640),
+            input.spp.unwrap_or(24),
             true,
         )
         .await
@@ -1287,8 +1344,8 @@ async fn api_render_filmstrip(
             &ctx.runtime.artifacts_dir,
             input.sample_count.unwrap_or(6),
             input.duration_sec,
-            input.panel_px.unwrap_or(260),
-            input.spp.unwrap_or(10),
+            input.panel_px.unwrap_or(480),
+            input.spp.unwrap_or(18),
             true,
         )
         .await
@@ -1311,6 +1368,122 @@ async fn api_render_filmstrip(
         }
         Err(e) => Json(json!({ "ok": false, "error": e })),
     }
+}
+
+#[derive(Deserialize)]
+struct SpatialDiagnoseApiInput {
+    space_id: i64,
+    script: Option<String>,
+    #[serde(default)]
+    clearance_pairs: Vec<spatial_probe::ClearancePairQuery>,
+    #[serde(default)]
+    section_slices: Vec<spatial_probe::SectionSliceQuery>,
+}
+
+async fn api_spatial_diagnose(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<SpatialDiagnoseApiInput>,
+) -> Json<Value> {
+    let (_, stored_script) = ctx
+        .runtime
+        .store
+        .get_space_script_and_cartridge(input.space_id)
+        .unwrap_or_default();
+    let code = input
+        .script
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(stored_script);
+    let req = spatial_probe::SpatialDiagnoseRequest {
+        clearance_pairs: input.clearance_pairs,
+        section_slices: input.section_slices,
+    };
+    match spatial_probe::diagnose_spatial_hierarchy_and_occlusion(
+        &ctx.runtime.vendor_bob_dir,
+        &code,
+        &req,
+    )
+    .await
+    {
+        Ok(val) => Json(val),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
+struct SpatialProbeApiInput {
+    space_id: i64,
+    script: Option<String>,
+    #[serde(flatten)]
+    probe: spatial_probe::SpatialProbeRequest,
+}
+
+async fn api_spatial_probe(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<SpatialProbeApiInput>,
+) -> Json<Value> {
+    let (_, stored_script) = ctx
+        .runtime
+        .store
+        .get_space_script_and_cartridge(input.space_id)
+        .unwrap_or_default();
+    let code = input
+        .script
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(stored_script);
+    let policy = ctx
+        .runtime
+        .store
+        .get_routing_policy(input.space_id)
+        .unwrap_or_default();
+    let resolved = agents::resolve_live_provider_for_role(
+        &ctx.runtime.store,
+        &policy.matrix.director_coordinator,
+        false,
+        false,
+    )
+    .ok()
+    .flatten();
+    let auth_ref = resolved.as_ref().map(|(a, _)| a);
+    let model_ref = resolved.as_ref().map(|(_, b)| b.model_id.as_str());
+
+    match spatial_probe::execute_spatial_probe_render(
+        &ctx.runtime.workspace_root,
+        &ctx.runtime.vendor_bob_dir,
+        &ctx.runtime.artifacts_dir,
+        &ctx.runtime.store,
+        input.space_id,
+        &code,
+        &input.probe,
+        auth_ref,
+        model_ref,
+    )
+    .await
+    {
+        Ok(mut val) => {
+            let gallery =
+                spatial_probe::load_saved_probe_gallery(&ctx.runtime.workspace_root, input.space_id);
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "gallery".into(),
+                    serde_json::to_value(gallery).unwrap_or_else(|_| json!([])),
+                );
+            }
+            Json(val)
+        }
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+async fn api_list_spatial_probes(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    let sid = q
+        .get("space_id")
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(1);
+    let gallery = spatial_probe::load_saved_probe_gallery(&ctx.runtime.workspace_root, sid);
+    Json(json!({ "ok": true, "probes": gallery }))
 }
 
 #[derive(Deserialize)]
@@ -1673,6 +1846,343 @@ async fn api_agent_run(
         }
         Err(e) => Json(json!({ "ok": false, "reply": format!("执行异常: {e}"), "error": e })),
     }
+}
+
+#[derive(Deserialize)]
+struct ResumeRunInput {
+    space_id: i64,
+    conversation_id: String,
+    run_id: Option<String>,
+    message_id: Option<i64>,
+    async_mode: Option<bool>,
+}
+
+async fn api_agent_resume_run(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<ResumeRunInput>,
+) -> Json<Value> {
+    let async_mode = input.async_mode.unwrap_or(true);
+    let new_run_id = format!(
+        "resume_{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..10]
+    );
+    if async_mode {
+        let _ = ctx.runtime.event_bus.register_run_with_lifecycle(
+            &new_run_id,
+            input.space_id,
+            &input.conversation_id,
+            "resuming",
+            "CheckpointResume",
+            runtime_bus::RunStatePhase::Queued,
+        );
+    }
+
+    let app = ctx.laravel_app.clone();
+    let app_inner = ctx.laravel_app.clone();
+    let rt = ctx.runtime.clone();
+    let store_err = ctx.runtime.store.clone();
+    let sid = input.space_id;
+    let cid = input.conversation_id.clone();
+    let cid_err = input.conversation_id.clone();
+    let target_rid = input.run_id.clone();
+    let target_mid = input.message_id;
+    let rid_for_task = new_run_id.clone();
+
+    let handle = tokio::spawn(async move {
+        let res = app
+            .scope(async move || {
+                resume_interrupted_agent_run(
+                    app_inner,
+                    rt,
+                    sid,
+                    &cid,
+                    target_rid.as_deref(),
+                    target_mid,
+                    Some(rid_for_task),
+                )
+                .await
+            })
+            .await;
+
+        if let Err(ref err_msg) = res
+            && async_mode
+            && !err_msg.starts_with("[PARTIAL_SAVED]")
+        {
+            let _ = store_err.append_studio_message(
+                &cid_err,
+                sid,
+                "system",
+                "RuntimeGuard",
+                "error",
+                "RunError",
+                "",
+                &format!("断点续跑异常: {err_msg}"),
+                &json!([]),
+                &json!([]),
+                None,
+                &json!([]),
+                0.0,
+                &json!({}),
+            );
+        }
+        res
+    });
+
+    if async_mode {
+        return Json(json!({
+            "ok": true,
+            "async_dispatched": true,
+            "run_id": new_run_id,
+            "conversation_id": input.conversation_id,
+        }));
+    }
+
+    match handle.await {
+        Ok(Ok(outcome)) => {
+            let space = build_space_view(&ctx, input.space_id, false).await;
+            let messages = ctx
+                .runtime
+                .store
+                .list_studio_messages(&outcome.conversation_id, false)
+                .unwrap_or_default();
+            Json(json!({
+                "ok": true,
+                "run_id": outcome.run_id,
+                "conversation_id": outcome.conversation_id,
+                "message_id": outcome.message_id,
+                "reply": outcome.reply,
+                "space": space,
+                "messages": messages,
+            }))
+        }
+        Ok(Err(e)) => Json(json!({ "ok": false, "error": e })),
+        Err(join_err) => Json(json!({ "ok": false, "error": format!("Join error: {join_err}") })),
+    }
+}
+
+// ==================== Zero-Shell Project Workspace VFS & TS/JS Runner Endpoints ====================
+
+async fn api_workspace_list_files(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    let space_id = q
+        .get("space_id")
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(1);
+    let subpath = q.get("subpath").map(String::as_str);
+    match workspace_sandbox::ws_list_files(
+        &ctx.runtime.workspace_root,
+        &ctx.runtime.artifacts_dir,
+        &ctx.runtime.store,
+        space_id,
+        subpath,
+        true,
+    ) {
+        Ok(v) => Json(v),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+async fn api_workspace_read_file(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    let space_id = q
+        .get("space_id")
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(1);
+    let path = q.get("path").map(String::as_str).unwrap_or("scene.pipe");
+    let start_line = q.get("start_line").and_then(|s| s.parse::<usize>().ok());
+    let end_line = q
+        .get("end_line")
+        .and_then(|s| s.parse::<usize>().ok())
+        .or(Some(20_000));
+    match workspace_sandbox::ws_read_file(
+        &ctx.runtime.workspace_root,
+        &ctx.runtime.artifacts_dir,
+        &ctx.runtime.store,
+        space_id,
+        path,
+        start_line,
+        end_line,
+    ) {
+        Ok(v) => Json(v),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
+struct WorkspaceWriteInput {
+    space_id: i64,
+    path: String,
+    content: String,
+    #[serde(default)]
+    sync_canvas: Option<bool>,
+}
+
+async fn api_workspace_write_file(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<WorkspaceWriteInput>,
+) -> Json<Value> {
+    let write_res = match workspace_sandbox::ws_write_file(
+        &ctx.runtime.workspace_root,
+        &ctx.runtime.artifacts_dir,
+        input.space_id,
+        &input.path,
+        &input.content,
+        true,
+    ) {
+        Ok(v) => v,
+        Err(e) => return Json(json!({ "ok": false, "error": e })),
+    };
+
+    let should_sync = input.sync_canvas.unwrap_or(false)
+        || matches!(
+            input.path.trim(),
+            "scene.pipe" | "board.pcb" | "app.blood"
+        );
+    let mut space_view = Value::Null;
+    if should_sync
+        && let Ok((cart_id, _)) = ctx
+            .runtime
+            .store
+            .get_space_script_and_cartridge(input.space_id)
+    {
+        if let Some(cart) = ctx
+            .runtime
+            .registry
+            .get(&cart_id)
+            .or_else(|| ctx.runtime.registry.default_cartridge())
+            && let Ok(diff) = cart
+                .evaluate_and_score_potential(
+                    input.space_id as u64,
+                    &input.content,
+                    true,
+                    &ctx.runtime.artifacts_dir,
+                )
+                .await
+            && diff.ok
+        {
+            let phi = diff.potential.phi_total();
+            let wt = diff.potential.leaky_or_unrouted_count == 0;
+            if let Ok(ep) = ctx.runtime.store.update_space_script_and_potential(
+                input.space_id,
+                &cart_id,
+                &input.content,
+                phi,
+            ) {
+                let _ = ctx.runtime.store.record_space_revision(
+                    input.space_id,
+                    ep,
+                    "WorkspaceEditor",
+                    &format!("保存项目文件 `{}` 同步画布", input.path),
+                    &input.content,
+                    phi,
+                    wt,
+                    &diff.compact_observation,
+                );
+            }
+            if let Ok(mut map) = ctx.space_eval_cache.lock() {
+                map.remove(&input.space_id);
+            }
+        }
+        space_view = build_space_view(&ctx, input.space_id, false).await;
+    }
+
+    Json(json!({
+        "ok": true,
+        "file": write_res,
+        "space": space_view,
+    }))
+}
+
+#[derive(Deserialize)]
+struct WorkspacePathInput {
+    space_id: i64,
+    path: String,
+}
+
+async fn api_workspace_delete_file(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<WorkspacePathInput>,
+) -> Json<Value> {
+    match workspace_sandbox::ws_delete_file(
+        &ctx.runtime.workspace_root,
+        &ctx.runtime.artifacts_dir,
+        input.space_id,
+        &input.path,
+    ) {
+        Ok(v) => Json(v),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+async fn api_workspace_analyze_file(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<WorkspacePathInput>,
+) -> Json<Value> {
+    match workspace_sandbox::ws_analyze_file(
+        &ctx.runtime.workspace_root,
+        &ctx.runtime.artifacts_dir,
+        &ctx.runtime.store,
+        input.space_id,
+        &input.path,
+    ) {
+        Ok(v) => Json(v),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
+struct WorkspaceRunCodeInput {
+    space_id: i64,
+    code: Option<String>,
+    entry_file: Option<String>,
+    timeout_ms: Option<u64>,
+}
+
+async fn api_workspace_run_code(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<WorkspaceRunCodeInput>,
+) -> Json<Value> {
+    let cart_id = ctx
+        .runtime
+        .store
+        .get_space_script_and_cartridge(input.space_id)
+        .map(|(c, _)| c)
+        .unwrap_or_else(|_| "3d-studio".into());
+
+    let rep = workspace_sandbox::run_workspace_typescript_sandbox(
+        &ctx.runtime.workspace_root,
+        &ctx.runtime.vendor_bob_dir,
+        &ctx.runtime.artifacts_dir,
+        input.space_id,
+        &cart_id,
+        ctx.runtime.store.clone(),
+        ctx.runtime.registry.clone(),
+        ctx.runtime.deferred_tools.clone(),
+        ctx.runtime.arena.clone(),
+        input.code.as_deref(),
+        input.entry_file.as_deref(),
+        input.timeout_ms.unwrap_or(25_000),
+    )
+    .await;
+
+    let space_view = if rep.scene_mutated {
+        if let Ok(mut map) = ctx.space_eval_cache.lock() {
+            map.remove(&input.space_id);
+        }
+        build_space_view(&ctx, input.space_id, false).await
+    } else {
+        Value::Null
+    };
+
+    Json(json!({
+        "ok": rep.ok,
+        "report": rep,
+        "space": space_view,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -2926,6 +3436,362 @@ async fn api_plugin_uninstall(
             "installed_plugins": skills_plugins::list_installed_plugins(root),
             "featured_catalog": skills_plugins::list_featured_catalog(root),
         })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+// ==================== Decoupled Target Evaluation, Exploded View, 3D Printing & Bambu P2S Endpoints ====================
+
+#[derive(Deserialize)]
+struct EvalTargetInput {
+    space_id: i64,
+    target_path: String,
+    #[serde(default = "default_true_flag")]
+    render_preview: bool,
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+async fn api_workspace_eval_target(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<EvalTargetInput>,
+) -> Json<Value> {
+    if input.target_path.trim() == "scene.pipe" || input.target_path.trim().is_empty() {
+        let space = build_space_view(&ctx, input.space_id, false).await;
+        return Json(json!({
+            "ok": true,
+            "target_path": "scene.pipe",
+            "is_main_scene": true,
+            "glb_url": space.get("glb_url"),
+            "preview_url": space.get("preview_url"),
+            "parts": space.get("parts"),
+            "watertight_ok": space.get("watertight_ok"),
+            "script": space.get("primary_script"),
+        }));
+    }
+    match assembly_print::evaluate_decoupled_workspace_target(
+        &ctx.runtime.workspace_root,
+        &ctx.runtime.artifacts_dir,
+        &ctx.runtime.vendor_bob_dir,
+        input.space_id,
+        &input.target_path,
+        input.render_preview,
+    )
+    .await
+    {
+        Ok(val) => Json(val),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+async fn api_print3d_get_manifest(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    let space_id = q
+        .get("space_id")
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(1);
+    let (_, script) = ctx
+        .runtime
+        .store
+        .get_space_script_and_cartridge(space_id)
+        .unwrap_or_default();
+    let c3d = Cartridge3dStudio::new(&ctx.runtime.vendor_bob_dir);
+    let parts = c3d
+        .inspect_parts_and_visibility(&script)
+        .await
+        .map(|(p, _)| p)
+        .unwrap_or_default();
+    let manifest = assembly_print::synthesize_assembly_manifest(
+        &ctx.runtime.workspace_root,
+        space_id,
+        &script,
+        &parts,
+    );
+    Json(json!({ "ok": true, "manifest": manifest }))
+}
+
+#[derive(Deserialize)]
+struct SaveManifestInput {
+    space_id: i64,
+    manifest: assembly_print::AssemblyManifest,
+}
+
+async fn api_print3d_save_manifest(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<SaveManifestInput>,
+) -> Json<Value> {
+    let ws_dir = workspace_sandbox::space_workspace_dir(&ctx.runtime.workspace_root, input.space_id);
+    match serde_json::to_string_pretty(&input.manifest) {
+        Ok(pretty) => {
+            if let Err(e) = std::fs::write(ws_dir.join("assembly_manifest.json"), pretty) {
+                return Json(json!({ "ok": false, "error": e.to_string() }));
+            }
+            let space = build_space_view(&ctx, input.space_id, false).await;
+            Json(json!({ "ok": true, "manifest": input.manifest, "space": space }))
+        }
+        Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
+    }
+}
+
+#[derive(Deserialize)]
+struct DecomposePartsInput {
+    space_id: i64,
+    #[serde(default = "default_true_flag")]
+    only_printable: bool,
+    filter_parts: Option<Vec<String>>,
+}
+
+async fn api_print3d_decompose_parts(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<DecomposePartsInput>,
+) -> Json<Value> {
+    let (_, script) = match ctx.runtime.store.get_space_script_and_cartridge(input.space_id) {
+        Ok(pair) => pair,
+        Err(e) => return Json(json!({ "ok": false, "error": e })),
+    };
+    match assembly_print::decompose_project_parts(
+        &ctx.runtime.workspace_root,
+        &ctx.runtime.vendor_bob_dir,
+        input.space_id,
+        &script,
+        input.only_printable,
+        input.filter_parts.as_deref(),
+    )
+    .await
+    {
+        Ok(mut val) => {
+            let space = build_space_view(&ctx, input.space_id, false).await;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("space".into(), space);
+            }
+            Json(val)
+        }
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
+struct LayoutPlatesInput {
+    space_id: i64,
+    #[serde(default)]
+    config: assembly_print::SlicingProcessConfig,
+}
+
+async fn api_print3d_layout_plates(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<LayoutPlatesInput>,
+) -> Json<Value> {
+    let (_, script) = match ctx.runtime.store.get_space_script_and_cartridge(input.space_id) {
+        Ok(pair) => pair,
+        Err(e) => return Json(json!({ "ok": false, "error": e })),
+    };
+    match assembly_print::layout_and_audit_print_plates(
+        &ctx.runtime.workspace_root,
+        &ctx.runtime.artifacts_dir,
+        &ctx.runtime.vendor_bob_dir,
+        input.space_id,
+        &script,
+        &input.config,
+    )
+    .await
+    {
+        Ok(rep) => {
+            let space = build_space_view(&ctx, input.space_id, false).await;
+            Json(json!({ "ok": true, "report": rep, "space": space }))
+        }
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+async fn api_print3d_detect_slicers(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    let custom = q.get("custom_path").map(String::as_str).or_else(|| {
+        None
+    });
+    let default_printer_cli = ctx
+        .runtime
+        .store
+        .list_printer_connections()
+        .ok()
+        .and_then(|v| v.into_iter().find_map(|p| p.slicer_cli_path));
+    let engines = assembly_print::discover_local_slicer_engines(
+        custom.or(default_printer_cli.as_deref()),
+    );
+    Json(json!({ "ok": true, "slicers": engines }))
+}
+
+#[derive(Deserialize)]
+struct RunSlicerInput {
+    space_id: i64,
+    #[serde(default)]
+    config: assembly_print::SlicingProcessConfig,
+    custom_cli_path: Option<String>,
+}
+
+async fn api_print3d_run_slicer(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<RunSlicerInput>,
+) -> Json<Value> {
+    let fallback_cli = input.custom_cli_path.clone().or_else(|| {
+        ctx.runtime
+            .store
+            .list_printer_connections()
+            .ok()
+            .and_then(|v| v.into_iter().find_map(|p| p.slicer_cli_path))
+    });
+    match assembly_print::run_external_slicer_cli(
+        &ctx.runtime.workspace_root,
+        &ctx.runtime.artifacts_dir,
+        input.space_id,
+        &input.config,
+        fallback_cli.as_deref(),
+    )
+    .await
+    {
+        Ok(val) => Json(val),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+async fn api_print3d_list_printers(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+) -> Json<Value> {
+    let printers = ctx
+        .runtime
+        .store
+        .list_printer_connections()
+        .unwrap_or_default();
+    let default_cli = printers.iter().find_map(|p| p.slicer_cli_path.as_deref());
+    let slicers = assembly_print::discover_local_slicer_engines(default_cli);
+    Json(json!({
+        "ok": true,
+        "printers": printers,
+        "slicers": slicers,
+    }))
+}
+
+async fn api_print3d_save_printer(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<store::UpsertPrinterConnectionInput>,
+) -> Json<Value> {
+    match ctx.runtime.store.upsert_printer_connection(&input) {
+        Ok(saved) => {
+            let printers = ctx
+                .runtime
+                .store
+                .list_printer_connections()
+                .unwrap_or_default();
+            Json(json!({ "ok": true, "printer": saved, "printers": printers }))
+        }
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
+struct DeletePrinterInput {
+    printer_id: String,
+}
+
+async fn api_print3d_delete_printer(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<DeletePrinterInput>,
+) -> Json<Value> {
+    match ctx.runtime.store.delete_printer_connection(&input.printer_id) {
+        Ok(_) => {
+            let printers = ctx
+                .runtime
+                .store
+                .list_printer_connections()
+                .unwrap_or_default();
+            Json(json!({ "ok": true, "printers": printers }))
+        }
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+async fn api_print3d_discover_printers() -> Json<Value> {
+    let found = bambu_printer::discover_bambu_printers_lan(1_600).await;
+    Json(json!({ "ok": true, "discovered": found }))
+}
+
+async fn api_print3d_printer_status(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    let pid = q.get("printer_id").map(String::as_str);
+    let conn = match ctx.runtime.store.decrypt_printer_connection(pid) {
+        Ok(Some(c)) => c,
+        Ok(None) => return Json(json!({ "ok": false, "error": "尚未添加拓竹 3D 打印机，请先填入打印机局域网 IP、序列号与 8 位访问码" })),
+        Err(e) => return Json(json!({ "ok": false, "error": e })),
+    };
+    match bambu_printer::query_bambu_printer_status(&conn).await {
+        Ok(tel) => Json(json!({ "ok": true, "telemetry": tel })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
+struct PrinterControlInput {
+    printer_id: Option<String>,
+    action: String,
+}
+
+async fn api_print3d_printer_control(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<PrinterControlInput>,
+) -> Json<Value> {
+    let conn = match ctx
+        .runtime
+        .store
+        .decrypt_printer_connection(input.printer_id.as_deref())
+    {
+        Ok(Some(c)) => c,
+        Ok(None) => return Json(json!({ "ok": false, "error": "尚未配置拓竹 3D 打印机连接" })),
+        Err(e) => return Json(json!({ "ok": false, "error": e })),
+    };
+    match bambu_printer::send_bambu_control_command(&conn, &input.action).await {
+        Ok(res) => Json(res),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
+struct PrinterDispatchInput {
+    space_id: i64,
+    printer_id: Option<String>,
+    #[serde(flatten)]
+    options: bambu_printer::BambuPrintDispatchOptions,
+}
+
+async fn api_print3d_printer_dispatch(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<PrinterDispatchInput>,
+) -> Json<Value> {
+    let conn = match ctx
+        .runtime
+        .store
+        .decrypt_printer_connection(input.printer_id.as_deref())
+    {
+        Ok(Some(c)) => c,
+        Ok(None) => return Json(json!({ "ok": false, "error": "尚未配置拓竹 3D 打印机连接" })),
+        Err(e) => return Json(json!({ "ok": false, "error": e })),
+    };
+    match bambu_printer::upload_and_dispatch_bambu_print(
+        &ctx.runtime.workspace_root,
+        &ctx.runtime.artifacts_dir,
+        input.space_id,
+        &conn,
+        &input.options,
+    )
+    .await
+    {
+        Ok(res) => Json(res),
         Err(e) => Json(json!({ "ok": false, "error": e })),
     }
 }

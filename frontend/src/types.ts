@@ -58,6 +58,184 @@ export interface ChoreographyMetadata {
   uses_camera_motion: boolean;
 }
 
+export type ManufacturingPartRole = "printable" | "cots_hardware" | "environment";
+
+export interface AssemblyPartEntry {
+  name: string;
+  subsystem: string;
+  role: ManufacturingPartRole;
+  material: string;
+  color_hex: string;
+  recommended_filament: string;
+  dimensions_mm: [number, number, number];
+  volume_cm3: number;
+  faces: number;
+  watertight: boolean;
+  explode_dir: [number, number, number];
+  explode_distance_m: number;
+  explode_stage: number;
+  standalone_pipe_path?: string | null;
+  standalone_stl_path?: string | null;
+}
+
+export interface WorkspaceDeliverableTarget {
+  path: string;
+  label: string;
+  kind: string;
+  size_bytes: number;
+}
+
+export interface AssemblyManifest {
+  space_id: number;
+  active_target: string;
+  default_explode_scale: number;
+  parts: AssemblyPartEntry[];
+  deliverables: WorkspaceDeliverableTarget[];
+}
+
+export interface SlicingProcessConfig {
+  printer_model: string;
+  bed_x_mm: number;
+  bed_y_mm: number;
+  bed_z_mm: number;
+  nozzle_mm: number;
+  layer_height_mm: number;
+  wall_loops: number;
+  infill_density_pct: number;
+  infill_pattern: string;
+  enable_support: boolean;
+  support_type: string;
+  support_style: string;
+  support_threshold_deg: number;
+  support_on_build_plate_only: boolean;
+  brim_type: string;
+  part_spacing_mm: number;
+  group_plates_by_filament: boolean;
+  auto_orient: boolean;
+  selected_parts: string[];
+}
+
+export interface PackedPlatePartPlacement {
+  part_name: string;
+  plate_index: number;
+  extruder_slot: number;
+  color_hex: string;
+  filament: string;
+  orientation: string;
+  center_xy_mm: [number, number];
+  size_mm: [number, number, number];
+  volume_cm3: number;
+  estimated_grams: number;
+  overhang_area_pct: number;
+  needs_support: boolean;
+  needs_brim: boolean;
+  stl_url?: string | null;
+  dfm_notes: string[];
+}
+
+export interface BuildPlateSummary {
+  plate_index: number;
+  title: string;
+  filament_group: string;
+  color_hex: string;
+  part_count: number;
+  max_height_mm: number;
+  estimated_layers: number;
+  estimated_filament_grams: number;
+  estimated_print_minutes: number;
+  requires_support: boolean;
+  placements: PackedPlatePartPlacement[];
+}
+
+export interface PrintLayoutAndDfmReport {
+  ok: boolean;
+  printer_model: string;
+  bed_size_mm: [number, number, number];
+  nozzle_mm: number;
+  process: SlicingProcessConfig;
+  total_printable_parts: number;
+  excluded_cots_or_env_parts: string[];
+  oversized_parts: string[];
+  total_plates: number;
+  total_estimated_grams: number;
+  total_estimated_minutes: number;
+  dfm_warnings: string[];
+  engineering_recommendations: string[];
+  plates: BuildPlateSummary[];
+  workspace_3mf_path: string;
+  download_3mf_url?: string | null;
+}
+
+export interface PrinterConnectionSummary {
+  id: string;
+  name: string;
+  brand: string;
+  model_code: string;
+  host_ip: string;
+  serial_number: string;
+  access_code_masked: string;
+  mqtt_port: number;
+  ftps_port: number;
+  build_x_mm: number;
+  build_y_mm: number;
+  build_z_mm: number;
+  nozzle_mm: number;
+  bed_type: string;
+  has_ams: boolean;
+  slicer_cli_path?: string | null;
+  is_default: boolean;
+  updated_at: string;
+}
+
+export interface AmsTrayStatus {
+  ams_id: number;
+  slot_index: number;
+  filament_type: string;
+  color_hex: string;
+  nozzle_temp_min?: number | null;
+  nozzle_temp_max?: number | null;
+}
+
+export interface BambuPrinterLiveTelemetry {
+  ok: boolean;
+  printer_id: string;
+  printer_name: string;
+  model_code: string;
+  host_ip: string;
+  gcode_state: string;
+  progress_pct: number;
+  remaining_minutes: number;
+  current_layer: number;
+  total_layers: number;
+  subtask_name: string;
+  nozzle_temp_c: number;
+  nozzle_target_c: number;
+  bed_temp_c: number;
+  bed_target_c: number;
+  chamber_temp_c?: number | null;
+  speed_level: number;
+  chamber_light_on: boolean;
+  wifi_signal?: string | null;
+  ams_trays: AmsTrayStatus[];
+}
+
+export interface SavedSpatialProbeItem {
+  probe_id: string;
+  mode: string;
+  label: string;
+  quality_tier: string;
+  width: number;
+  height: number;
+  spp: number;
+  image_url: string;
+  camera_at: [number, number, number];
+  camera_look: [number, number, number];
+  fov_deg: number;
+  elapsed_ms: number;
+  visible_part_count: number;
+  created_at_ms: number;
+}
+
 export interface SpaceView {
   space_id: number;
   slug: string;
@@ -70,6 +248,9 @@ export interface SpaceView {
   human_anchors: any[];
   compact_observation: string;
   parts: BobPartReport[];
+  assembly_manifest?: AssemblyManifest | null;
+  last_print_layout?: PrintLayoutAndDfmReport | null;
+  spatial_probes?: SavedSpatialProbeItem[];
   warnings: string[];
   potential_score: number;
   watertight_ok: boolean;

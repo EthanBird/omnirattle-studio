@@ -6,19 +6,31 @@ import {
   Copy,
   Download,
   FileDown,
+  FolderTree,
   History,
   LayoutGrid,
   Maximize2,
   Minimize2,
   Play,
+  Printer,
+  RotateCcw,
   ScanEye,
+  Scissors,
   ShieldCheck,
+  Sparkles,
   X,
 } from "lucide-react";
-import { BunnyTaskRecord, SpaceView } from "../types";
+import {
+  BunnyTaskRecord,
+  PrintLayoutAndDfmReport,
+  SavedSpatialProbeItem,
+  SpaceView,
+} from "../types";
 import { ThreeViewport } from "./ThreeViewport";
 import { PcbAndBloodCanvas } from "./PcbAndBloodCanvas";
-import { resolveArtifactUrl } from "../api/client";
+import { WorkspaceFilesPane } from "./WorkspaceFilesPane";
+import { Print3dStudioPane } from "./Print3dStudioPane";
+import { apiPost, resolveArtifactUrl } from "../api/client";
 
 interface ArtifactStudioDrawerProps {
   theme: "dark" | "light";
@@ -48,7 +60,7 @@ interface ArtifactStudioDrawerProps {
   onRequestLocalVideo: () => void;
   onRunManualVerifier: () => void;
   onExportCad: (format: "glb" | "stl" | "obj" | "3mf") => void;
-  onRefreshSpace: () => void;
+  onRefreshSpace: (nextSpace?: SpaceView) => void;
 }
 
 export const ArtifactStudioDrawer: React.FC<ArtifactStudioDrawerProps> = ({
@@ -81,10 +93,110 @@ export const ArtifactStudioDrawer: React.FC<ArtifactStudioDrawerProps> = ({
   onExportCad,
   onRefreshSpace,
 }) => {
-  const [tab, setTab] = useState<"canvas" | "code" | "inspect">("canvas");
+  const [tab, setTab] = useState<"canvas" | "code" | "files" | "print3d" | "inspect">("canvas");
   const [showExportMenu, setShowExportMenu] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
+  const [activeTargetPath, setActiveTargetPath] = useState<string>("scene.pipe");
+  const [decoupledTargetOverride, setDecoupledTargetOverride] = useState<{
+    target_path: string;
+    glb_url: string | null;
+    preview_url: string | null;
+    parts: any[];
+    watertight_ok: boolean;
+    script: string;
+  } | null>(null);
+  const [livePrintLayout, setLivePrintLayout] = useState<PrintLayoutAndDfmReport | null>(
+    space.last_print_layout || null
+  );
+  const [forcedBedPlate, setForcedBedPlate] = useState<number | null>(null);
+  const [probeTier, setProbeTier] = useState<"hd" | "2k" | "4k">("hd");
+  const [probeTargetPart, setProbeTargetPart] = useState<string>("");
+  const [probeBusy, setProbeBusy] = useState<string | null>(null);
+  const [probeError, setProbeError] = useState<string | null>(null);
+  const [probeGallery, setProbeGallery] = useState<SavedSpatialProbeItem[]>(
+    space.spatial_probes || []
+  );
+  const [spatialDiagnosis, setSpatialDiagnosis] = useState<any | null>(null);
   const gutterRef = useRef<HTMLDivElement | null>(null);
+
+  React.useEffect(() => {
+    setActiveTargetPath("scene.pipe");
+    setDecoupledTargetOverride(null);
+    setLivePrintLayout(space.last_print_layout || null);
+    setProbeGallery(space.spatial_probes || []);
+    setSpatialDiagnosis(null);
+    setProbeError(null);
+  }, [space.space_id, space.epochs.topo_epoch, space.last_print_layout, space.spatial_probes]);
+
+  const handleRunSpatialDiagnose = async () => {
+    setProbeBusy("diagnose");
+    setProbeError(null);
+    try {
+      const res = await apiPost("/api/studio/spatial-diagnose", {
+        space_id: space.space_id,
+      });
+      if (res?.ok) {
+        setSpatialDiagnosis(res);
+      } else {
+        setProbeError(res?.error || "空间遮挡诊断失败");
+      }
+    } finally {
+      setProbeBusy(null);
+    }
+  };
+
+  const handleRunSpatialProbe = async (
+    mode: string,
+    extra: Record<string, any> = {}
+  ) => {
+    setProbeBusy(mode);
+    setProbeError(null);
+    try {
+      const res = await apiPost("/api/studio/spatial-probe", {
+        space_id: space.space_id,
+        mode,
+        quality_tier: probeTier,
+        target_parts:
+          extra.target_parts ||
+          (probeTargetPart ? [probeTargetPart] : []),
+        ...extra,
+      });
+      if (res?.ok) {
+        if (Array.isArray(res.gallery)) {
+          setProbeGallery(res.gallery);
+        }
+      } else {
+        setProbeError(res?.error || "空间探针渲染失败");
+      }
+    } finally {
+      setProbeBusy(null);
+    }
+  };
+
+  const handleSelectTargetPath = async (targetPath: string) => {
+    setActiveTargetPath(targetPath);
+    if (!targetPath || targetPath === "scene.pipe") {
+      setDecoupledTargetOverride(null);
+      setTab("canvas");
+      return;
+    }
+    const res = await apiPost("/api/workspace/eval-target", {
+      space_id: space.space_id,
+      target_path: targetPath,
+      render_preview: true,
+    });
+    if (res?.ok) {
+      setDecoupledTargetOverride({
+        target_path: targetPath,
+        glb_url: res.glb_url || null,
+        preview_url: res.preview_url || null,
+        parts: res.parts || [],
+        watertight_ok: Boolean(res.watertight_ok),
+        script: res.script || "",
+      });
+      setTab("canvas");
+    }
+  };
 
   const contactUrl = resolveArtifactUrl(space.contact_sheet_url);
   const isDirty = scriptDraft.trim() !== (space.primary_script || "").trim();
@@ -151,11 +263,30 @@ export const ArtifactStudioDrawer: React.FC<ArtifactStudioDrawerProps> = ({
             )}
           </button>
           <button
+            className={`segmented-tab ${tab === "files" ? "active" : ""}`}
+            onClick={() => setTab("files")}
+            title="浏览项目工作区文件、运行内嵌 TypeScript/math3d 脚本与原生 3D/数据分析"
+          >
+            <FolderTree size={13} />
+            <span>项目文件</span>
+          </button>
+          {space.cartridge_id === "3d-studio" && (
+            <button
+              className={`segmented-tab ${tab === "print3d" ? "active" : ""}`}
+              onClick={() => setTab("print3d")}
+              title="多零件拆解、拓竹 P2S 256³mm 自动摆盘、填充/树状支撑切片与局域网直连打印"
+            >
+              <Printer size={13} />
+              <span>3D打印·P2S</span>
+            </button>
+          )}
+          <button
             className={`segmented-tab ${tab === "inspect" ? "active" : ""}`}
             onClick={() => setTab("inspect")}
+            title="高清 Bob-GPU 多维空间探针：360° 六视图、车厢/腔体内窥镜、三维剥壳剖切、微距特写与遮挡诊断"
           >
             <ScanEye size={13} />
-            <span>几何与四视图</span>
+            <span>空间探针·多维视察</span>
           </button>
         </div>
 
@@ -231,38 +362,77 @@ export const ArtifactStudioDrawer: React.FC<ArtifactStudioDrawerProps> = ({
 
       {/* TAB 1: Interactive 3D / PCB / Blood Visual Canvas */}
       {tab === "canvas" && (
-        <div style={{ flex: 1, minHeight: 0 }}>
-          {space.cartridge_id === "pcb-eda" || space.cartridge_id === "vibe-blood" ? (
-            <PcbAndBloodCanvas space={space} onRefreshSpace={onRefreshSpace} />
-          ) : (
-            <ThreeViewport
-              theme={theme}
-              glbUrl={space.glb_url}
-              previewImageUrl={space.preview_url}
-              contactSheetUrl={space.contact_sheet_url}
-              filmstripUrl={space.filmstrip_url}
-              choreography={space.choreography}
-              scriptDraft={scriptDraft}
-              animMp4Url={space.anim_mp4_url}
-              animGifUrl={space.anim_gif_url}
-              parts={space.parts || []}
-              isWatertightOk={space.watertight_ok}
-              warningCount={space.warnings?.length || 0}
-              frame={frame}
-              totalFrames={totalFrames}
-              playbackSpeed={playbackSpeed}
-              isPlaying={isPlaying}
-              selectedPartName={selectedPartName}
-              onTogglePlay={onTogglePlay}
-              onScrubFrame={onScrubFrame}
-              onChangePlaybackSpeed={onChangePlaybackSpeed}
-              onLockHumanAnchor={onLockHumanAnchor}
-              onSelectPart={onSelectPart}
-              onRequestFilmstrip={onRequestFilmstrip}
-              onRequestLocalVideo={onRequestLocalVideo}
-              busyMedia={busyMedia}
-            />
+        <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
+          {decoupledTargetOverride && (
+            <div
+              style={{
+                padding: "5px 12px",
+                background: "var(--bg-sidebar)",
+                borderBottom: "1px solid var(--border-subtle)",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                fontSize: 11.5,
+              }}
+            >
+              <span>
+                当前解耦渲染单件目标: <code className="mono">{decoupledTargetOverride.target_path}</code>
+              </span>
+              <button
+                className="ghost-pill"
+                style={{ height: 22, fontSize: 11, padding: "0 8px" }}
+                onClick={() => handleSelectTargetPath("scene.pipe")}
+              >
+                <RotateCcw size={11} />
+                <span>返回总装主场景</span>
+              </button>
+            </div>
           )}
+          <div style={{ flex: 1, minHeight: 0 }}>
+            {space.cartridge_id === "pcb-eda" || space.cartridge_id === "vibe-blood" ? (
+              <PcbAndBloodCanvas space={space} onRefreshSpace={onRefreshSpace} />
+            ) : (
+              <ThreeViewport
+                theme={theme}
+                glbUrl={decoupledTargetOverride ? decoupledTargetOverride.glb_url : space.glb_url}
+                previewImageUrl={
+                  decoupledTargetOverride ? decoupledTargetOverride.preview_url : space.preview_url
+                }
+                contactSheetUrl={decoupledTargetOverride ? null : space.contact_sheet_url}
+                filmstripUrl={decoupledTargetOverride ? null : space.filmstrip_url}
+                choreography={space.choreography}
+                scriptDraft={decoupledTargetOverride ? decoupledTargetOverride.script : scriptDraft}
+                animMp4Url={decoupledTargetOverride ? null : space.anim_mp4_url}
+                animGifUrl={decoupledTargetOverride ? null : space.anim_gif_url}
+                parts={decoupledTargetOverride ? decoupledTargetOverride.parts : space.parts || []}
+                assemblyManifest={space.assembly_manifest}
+                printLayout={livePrintLayout || space.last_print_layout}
+                activeTargetPath={activeTargetPath}
+                onSelectTargetPath={handleSelectTargetPath}
+                forcedBedPlateIndex={forcedBedPlate}
+                onConsumeForcedBedPlate={() => setForcedBedPlate(null)}
+                isWatertightOk={
+                  decoupledTargetOverride
+                    ? decoupledTargetOverride.watertight_ok
+                    : space.watertight_ok
+                }
+                warningCount={space.warnings?.length || 0}
+                frame={frame}
+                totalFrames={totalFrames}
+                playbackSpeed={playbackSpeed}
+                isPlaying={isPlaying}
+                selectedPartName={selectedPartName}
+                onTogglePlay={onTogglePlay}
+                onScrubFrame={onScrubFrame}
+                onChangePlaybackSpeed={onChangePlaybackSpeed}
+                onLockHumanAnchor={onLockHumanAnchor}
+                onSelectPart={onSelectPart}
+                onRequestFilmstrip={onRequestFilmstrip}
+                onRequestLocalVideo={onRequestLocalVideo}
+                busyMedia={busyMedia}
+              />
+            )}
+          </div>
         </div>
       )}
 
@@ -450,10 +620,10 @@ export const ArtifactStudioDrawer: React.FC<ArtifactStudioDrawerProps> = ({
             gap: 18,
           }}
         >
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
             <div>
               <div style={{ fontWeight: 600, fontSize: "var(--fs-md)" }}>
-                形式化流形与多视角审计
+                三维多维空间探针 · 内窥镜 · 立体剖切与流形审计
               </div>
               <div
                 className="tabular"
@@ -463,20 +633,20 @@ export const ArtifactStudioDrawer: React.FC<ArtifactStudioDrawerProps> = ({
                 {space.watertight_ok ? "水密闭合验证通过 (WT=ok)" : "存在非闭合边或违例"}
               </div>
             </div>
-            <div style={{ display: "flex", gap: 6 }}>
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
               {space.cartridge_id === "3d-studio" && (
                 <button
                   className="ghost-pill"
-                  disabled={busyMedia}
+                  disabled={busyMedia || Boolean(probeBusy)}
                   onClick={onRequestContactSheet}
                 >
-                  渲染四视图
+                  渲染高清四视图
                 </button>
               )}
               <button
                 className="primary-btn"
                 style={{ height: 29 }}
-                disabled={busyMedia}
+                disabled={busyMedia || Boolean(probeBusy)}
                 onClick={onRunManualVerifier}
               >
                 <ShieldCheck size={13} />
@@ -485,6 +655,250 @@ export const ArtifactStudioDrawer: React.FC<ArtifactStudioDrawerProps> = ({
             </div>
           </div>
 
+          {space.cartridge_id === "3d-studio" && (
+            <div
+              style={{
+                padding: 13,
+                borderRadius: 12,
+                background: "var(--bg-elevated)",
+                border: "1px solid var(--border-subtle)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 10,
+                flexShrink: 0,
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, fontWeight: 600 }}>
+                  <Sparkles size={14} style={{ color: "var(--accent-emerald)" }} />
+                  <span>Bob-GPU 非破坏性虚拟镜头与内外剖切探针 (不修改 scene.pipe)</span>
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <select
+                    className="form-select"
+                    style={{ height: 26, fontSize: 11.5, padding: "0 8px", width: 155 }}
+                    value={probeTier}
+                    onChange={(e) => setProbeTier(e.target.value as "hd" | "2k" | "4k")}
+                  >
+                    <option value="hd">HD 高清 (1280p · 32spp)</option>
+                    <option value="2k">2K 超清 (1080p · 56spp)</option>
+                    <option value="4k">4K 母版 (1440p · 88spp)</option>
+                  </select>
+                  <select
+                    className="form-select"
+                    style={{ height: 26, fontSize: 11.5, padding: "0 8px", maxWidth: 175 }}
+                    value={probeTargetPart}
+                    onChange={(e) => setProbeTargetPart(e.target.value)}
+                  >
+                    <option value="">自动锁定核心主体/腔体</option>
+                    {(space.parts || []).map((p) => (
+                      <option key={p.name} value={p.name}>
+                        聚焦: {p.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                <button
+                  className="ghost-pill"
+                  disabled={Boolean(probeBusy)}
+                  onClick={() => void handleRunSpatialDiagnose()}
+                >
+                  <ScanEye size={12.5} />
+                  <span>{probeBusy === "diagnose" ? "扫描遮挡中…" : "扫描内部隐藏构件"}</span>
+                </button>
+                <button
+                  className="ghost-pill"
+                  disabled={Boolean(probeBusy)}
+                  onClick={() => void handleRunSpatialProbe("orbit_6view")}
+                >
+                  <LayoutGrid size={12.5} />
+                  <span>{probeBusy === "orbit_6view" ? "渲染六视图中…" : "360° 六视图 (含底盘)"}</span>
+                </button>
+                <button
+                  className="ghost-pill"
+                  disabled={Boolean(probeBusy)}
+                  onClick={() =>
+                    void handleRunSpatialProbe("interior_endoscope", { panorama_4way: true })
+                  }
+                >
+                  <Box size={12.5} />
+                  <span>
+                    {probeBusy === "interior_endoscope" ? "内窥渲染中…" : "车厢/腔体四向内窥镜"}
+                  </span>
+                </button>
+                <button
+                  className="ghost-pill"
+                  disabled={Boolean(probeBusy)}
+                  onClick={() =>
+                    void handleRunSpatialProbe("section_cutaway", {
+                      cut_axis: "diagonal",
+                      cut_shells_only: true,
+                    })
+                  }
+                >
+                  <Scissors size={12.5} />
+                  <span>
+                    {probeBusy === "section_cutaway" ? "剖切渲染中…" : "三维剥壳斜剖图 (保留内部件)"}
+                  </span>
+                </button>
+                <button
+                  className="ghost-pill"
+                  disabled={Boolean(probeBusy)}
+                  onClick={() =>
+                    void handleRunSpatialProbe("section_cutaway", {
+                      cut_axis: "x",
+                      cut_shells_only: false,
+                      label: "工程全实体横断面剖视",
+                    })
+                  }
+                >
+                  <Scissors size={12.5} />
+                  <span>工程全实体横断面</span>
+                </button>
+                <button
+                  className="ghost-pill"
+                  disabled={Boolean(probeBusy)}
+                  onClick={() => void handleRunSpatialProbe("zoom_macro")}
+                >
+                  <span>{probeBusy === "zoom_macro" ? "微距渲染中…" : "局部微距放大特写"}</span>
+                </button>
+                <button
+                  className="ghost-pill"
+                  disabled={Boolean(probeBusy)}
+                  onClick={() => void handleRunSpatialProbe("hd_hero")}
+                >
+                  <span>{probeBusy === "hd_hero" ? "高清渲染中…" : "主视角高清精渲"}</span>
+                </button>
+              </div>
+
+              {probeError && (
+                <div style={{ fontSize: 11.5, color: "var(--accent-danger)" }}>{probeError}</div>
+              )}
+
+              {spatialDiagnosis && (
+                <div
+                  style={{
+                    padding: "9px 11px",
+                    borderRadius: 9,
+                    background: "var(--bg-code)",
+                    border: "1px solid var(--border-subtle)",
+                    fontSize: 11.5,
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 5,
+                  }}
+                >
+                  <div>
+                    <strong>全向遮挡诊断：</strong>共 {spatialDiagnosis.total_parts} 个零件 ·{" "}
+                    <span style={{ color: "var(--accent-amber)", fontWeight: 600 }}>
+                      外部完全不可见的内部隐藏构件 {spatialDiagnosis.interior_occluded_count} 个
+                    </span>
+                    {spatialDiagnosis.excluded_backdrop_parts?.length > 0 && (
+                      <span style={{ color: "var(--text-muted)" }}>
+                        {" "}· 已自动排除远景背景 ({spatialDiagnosis.excluded_backdrop_parts.join(", ")})
+                      </span>
+                    )}
+                  </div>
+                  {spatialDiagnosis.interior_occluded_parts?.length > 0 && (
+                    <div style={{ color: "var(--text-secondary)", lineHeight: 1.5 }}>
+                      内部构件示例:{" "}
+                      {spatialDiagnosis.interior_occluded_parts.slice(0, 14).map((pn: string) => (
+                        <button
+                          key={pn}
+                          className="ghost-pill mono"
+                          style={{
+                            height: 20,
+                            fontSize: 10.5,
+                            padding: "0 6px",
+                            marginRight: 4,
+                            marginBottom: 3,
+                          }}
+                          title="点击对此内部构件执行微距/内窥探针"
+                          onClick={() => {
+                            setProbeTargetPart(pn);
+                            void handleRunSpatialProbe("zoom_macro", {
+                              target_parts: [pn],
+                              hide_parts: spatialDiagnosis.detected_enclosing_shells || [],
+                              label: `剥壳内部微距特写 (${pn})`,
+                            });
+                          }}
+                        >
+                          {pn}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {probeGallery.length > 0 && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: 4 }}>
+                  <div style={{ fontSize: 11.5, color: "var(--text-muted)", fontWeight: 600 }}>
+                    空间探针高清图集 ({probeGallery.length}) · 点击图片可在新标签页查看原尺寸无损大图
+                  </div>
+                  <div
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: probeGallery.length === 1 ? "1fr" : "repeat(auto-fit, minmax(240px, 1fr))",
+                      gap: 10,
+                    }}
+                  >
+                    {probeGallery.slice(0, 8).map((pg) => {
+                      const imgUrl = resolveArtifactUrl(pg.image_url);
+                      return (
+                        <div
+                          key={pg.probe_id}
+                          style={{
+                            borderRadius: 10,
+                            overflow: "hidden",
+                            border: "1px solid var(--border-subtle)",
+                            background: "var(--bg-code)",
+                          }}
+                        >
+                          {imgUrl && (
+                            <a href={imgUrl} target="_blank" rel="noreferrer">
+                              <img
+                                src={imgUrl}
+                                alt={pg.label}
+                                style={{
+                                  width: "100%",
+                                  display: "block",
+                                  maxHeight: 280,
+                                  objectFit: "contain",
+                                  background: "#0a0b0e",
+                                }}
+                              />
+                            </a>
+                          )}
+                          <div
+                            style={{
+                              padding: "6px 9px",
+                              fontSize: 11,
+                              display: "flex",
+                              justifyContent: "space-between",
+                              alignItems: "center",
+                              gap: 6,
+                            }}
+                          >
+                            <span style={{ fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                              {pg.label}
+                            </span>
+                            <span className="mono tabular" style={{ color: "var(--text-muted)", flexShrink: 0 }}>
+                              {pg.width}×{pg.height} · {pg.spp}spp · {(pg.elapsed_ms / 1000).toFixed(1)}s
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           {contactUrl && (
             <div
               style={{
@@ -492,6 +906,7 @@ export const ArtifactStudioDrawer: React.FC<ArtifactStudioDrawerProps> = ({
                 overflow: "hidden",
                 border: "1px solid var(--border-subtle)",
                 background: "var(--bg-elevated)",
+                flexShrink: 0,
               }}
             >
               <img
@@ -514,6 +929,7 @@ export const ArtifactStudioDrawer: React.FC<ArtifactStudioDrawerProps> = ({
                 borderRadius: 10,
                 overflow: "hidden",
                 background: "var(--bg-elevated)",
+                flexShrink: 0,
               }}
             >
               <table
@@ -640,6 +1056,32 @@ export const ArtifactStudioDrawer: React.FC<ArtifactStudioDrawerProps> = ({
             </div>
           )}
         </div>
+      )}
+
+      {/* TAB 3: Zero-Shell Project Workspace File Explorer, Native Analyzer & Embedded TS/math3d Runner */}
+      {tab === "files" && (
+        <WorkspaceFilesPane
+          space={space}
+          onSpaceUpdated={(nextSpace) => onRefreshSpace(nextSpace)}
+        />
+      )}
+
+      {/* TAB 4: Bambu Lab P2S 3D Printing Workbench (Part Decomposition, 256³mm Multi-Plate .3mf, Slicer CLI & Direct LAN Control) */}
+      {tab === "print3d" && (
+        <Print3dStudioPane
+          space={space}
+          onRefreshSpace={(nextSpace) => onRefreshSpace(nextSpace)}
+          onPreviewTargetOnCanvas={(targetPath) => {
+            void handleSelectTargetPath(targetPath);
+          }}
+          onOpenBedViewOnCanvas={(layout, plateIdx) => {
+            setLivePrintLayout(layout);
+            setDecoupledTargetOverride(null);
+            setActiveTargetPath("scene.pipe");
+            setForcedBedPlate(plateIdx || 1);
+            setTab("canvas");
+          }}
+        />
       )}
     </section>
   );

@@ -279,13 +279,23 @@ pub async fn resolve_media_source_to_local_file(
                         space_id as u64,
                         &script,
                         &artifacts_dir,
-                        300,
-                        12,
+                        640,
+                        24,
                         true,
                     )
                     .await;
             }
             p
+        }
+        "latest_probe" | "spatial_probe" => {
+            let gallery = crate::spatial_probe::load_saved_probe_gallery(workspace_root, space_id);
+            if let Some(first) = gallery.first() {
+                let clean = first.image_url.split('?').next().unwrap_or(&first.image_url);
+                let fname = clean.rsplit('/').next().unwrap_or("");
+                artifacts_dir.join(fname)
+            } else {
+                artifacts_dir.join(format!("space_{space_id}_preview.png"))
+            }
         }
         "filmstrip" | "filmstrip.png" => {
             let p = artifacts_dir.join(format!("space_{space_id}_filmstrip.png"));
@@ -301,8 +311,8 @@ pub async fn resolve_media_source_to_local_file(
                         &artifacts_dir,
                         6,
                         None,
-                        240,
-                        8,
+                        480,
+                        18,
                         true,
                     )
                     .await;
