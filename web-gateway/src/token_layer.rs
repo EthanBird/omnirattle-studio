@@ -1123,29 +1123,50 @@ pub async fn execute_deferred_tool(
                 .as_str()
                 .unwrap_or("//cartridges/cartridge-3d-studio/rattle-3d-extensions:kinematics_lib");
             let prefix = coerced_args.get("only_prefix").and_then(Value::as_str);
-            let nodes = env.store.list_compute_nodes().unwrap_or_default();
-            // Verify local AnTT spec & proof files exist and pass SpecASTHash integrity check
+            let run_colab = coerced_args
+                .get("run_on_colab")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let root = env
                 .vendor_bob_dir
                 .parent()
                 .and_then(Path::parent)
                 .unwrap_or_else(|| Path::new("."));
+
+            if run_colab {
+                let preset = if target.contains("arena") {
+                    "rattle-arena"
+                } else if target.contains("kinematics") || target.contains("rattle-3d") {
+                    "kinematics-ccd"
+                } else {
+                    "watertight-raytracer"
+                };
+                return crate::rattle_colab::verify_and_run_rattle_module(
+                    root,
+                    env.artifacts_dir,
+                    &crate::rattle_colab::RattleVerifyRequest {
+                        preset: Some(preset.into()),
+                        rattle_code: None,
+                        antt_code: None,
+                        nf_terms: Vec::new(),
+                        backend: Some("colab".into()),
+                        colab_tier: Some("T4".into()),
+                        keep_warm_sec: Some(240),
+                        space_id: env.space_id,
+                    },
+                )
+                .await;
+            }
+
+            let nodes = env.store.list_compute_nodes().unwrap_or_default();
             let spec_file: PathBuf = root
-                .join("cartridges")
-                .join("cartridge-3d-studio")
-                .join("rattle-3d-extensions")
-                .join("specs")
-                .join("Lib.antt");
-            let proof_file: PathBuf = root
-                .join("cartridges")
-                .join("cartridge-3d-studio")
-                .join("rattle-3d-extensions")
-                .join("proofs")
+                .join("rattle-kernels")
+                .join("watertight-raytracer")
+                .join("src")
                 .join("Lib.antt");
             let spec_src = tokio::fs::read_to_string(&spec_file).await.unwrap_or_default();
-            let proof_src = tokio::fs::read_to_string(&proof_file).await.unwrap_or_default();
             let spec_hash = blake3::hash(spec_src.as_bytes()).to_hex().to_string();
-            if let Some(cheat) = scan_for_reward_hacking(&proof_src, None, None) {
+            if let Some(cheat) = scan_for_reward_hacking(&spec_src, None, None) {
                 return Err(format!("Rattle proof anti-cheat violation: {cheat:?}"));
             }
             Ok(json!({
@@ -1155,7 +1176,7 @@ pub async fn execute_deferred_tool(
                 "spec_ast_blake3": spec_hash,
                 "anti_cheat_clean": true,
                 "configured_linux_fabric_nodes": nodes,
-                "note": "Local AnTT spec & proof AST verified clean; remote x86_64 Linux Bazel execution ready on configured SSH/Colab fabric.",
+                "note": "Local AnTT spec AST verified clean; call `rattle_prove_and_compile` (or pass `run_on_colab: true`) to execute live Anthropic `antt check --no-cache` + native x86_64-linux compilation on Google Colab.",
             }))
         }
 

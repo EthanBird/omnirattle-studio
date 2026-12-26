@@ -70,17 +70,40 @@ impl RunStatePhase {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PlanStepItem {
+    pub title: String,
+    /// `"pending"` | `"in_progress"` | `"done"` | `"skipped"` | `"failed"`
+    pub status: String,
+}
+
+fn default_narrative_source() -> String {
+    "agent".to_string()
+}
+
 /// Chronologically interleaved turn timeline segment:
-/// Ensures multi-step reasoning (`Thinking #1` -> `Tool A` -> `Thinking #2` -> `Tool B` -> `Thinking #3`)
-/// renders as distinct segmented thought blocks rather than one monolithic `<think>` dump!
+/// Ensures multi-step reasoning, Progress Updates / Step Summaries / Status Narratives,
+/// live Step Checklists, and Tool Result Micro-Digests render in exact chronological order!
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TurnTimelineSegment {
+    Plan {
+        steps: Vec<PlanStepItem>,
+    },
     Thinking {
         segment_id: String,
         step_index: usize,
         text: String,
         finished: bool,
+    },
+    Narrative {
+        segment_id: String,
+        step_index: usize,
+        text: String,
+        #[serde(default = "default_narrative_source")]
+        source: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        phase_badge: Option<String>,
     },
     Tool {
         id: String,
@@ -89,6 +112,10 @@ pub enum TurnTimelineSegment {
         status: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         progress: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        digest: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        elapsed_ms: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         output_preview: Option<String>,
     },
@@ -102,6 +129,10 @@ pub struct LiveRunSnapshot {
     pub phase: RunStatePhase,
     pub phase_label: String,
     pub phase_detail: String,
+    #[serde(default)]
+    pub focus_text: String,
+    #[serde(default)]
+    pub plan_steps: Vec<PlanStepItem>,
     pub step_index: usize,
     pub model_used: String,
     pub regime_used: String,
@@ -144,10 +175,20 @@ pub enum StudioSseEvent {
         phase: RunStatePhase,
         phase_label: String,
         phase_detail: String,
+        focus_text: String,
         step_index: usize,
         elapsed_ms: u64,
         idle_ms: u64,
         heartbeat_seq: u64,
+    },
+    ProgressUpdated {
+        run_id: String,
+        space_id: i64,
+        conversation_id: String,
+        focus_text: String,
+        narrative: Option<TurnTimelineSegment>,
+        plan_steps: Option<Vec<PlanStepItem>>,
+        clear_live_text: bool,
     },
     ReasoningDelta {
         run_id: String,
@@ -184,6 +225,10 @@ pub enum StudioSseEvent {
         call_id: String,
         tool_name: String,
         failed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        digest: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        elapsed_ms: Option<u64>,
         output_preview: String,
     },
     SceneArtifactUpdated {
@@ -268,6 +313,12 @@ pub enum StudioSseEvent {
     FastcolabAuthCompleted {
         account_email: String,
     },
+    ModelOAuthCompleted {
+        provider_slug: String,
+        display_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account_label: Option<String>,
+    },
 }
 
 pub struct ActiveRunHandle {
@@ -275,6 +326,14 @@ pub struct ActiveRunHandle {
     pub steering_notes: Arc<Mutex<Vec<String>>>,
     pub snapshot: LiveRunSnapshot,
     pub next_think_idx: usize,
+    pub next_narrative_idx: usize,
+    pub custom_focus_set_at_ms: u64,
+    pub has_narrative_in_current_phase: bool,
+    pub has_new_thinking_since_last_tool: bool,
+    pub completed_tools_in_prev_batch: usize,
+    pub last_completed_tool_label: Option<String>,
+    pub last_completed_digest: Option<String>,
+    pub tool_start_times: HashMap<String, u64>,
     pub heartbeat_abort: Option<AbortHandle>,
 }
 
@@ -406,6 +465,8 @@ impl RuntimeEventBus {
             phase: initial_phase,
             phase_label: initial_phase.label_zh().to_string(),
             phase_detail: initial_phase.label_zh().to_string(),
+            focus_text: "正在分析任务并规划执行阶段…".to_string(),
+            plan_steps: Vec::new(),
             step_index: 0,
             model_used: model_used.to_string(),
             regime_used: regime_used.to_string(),
@@ -425,6 +486,14 @@ impl RuntimeEventBus {
                 steering_notes: steering_notes.clone(),
                 snapshot,
                 next_think_idx: 0,
+                next_narrative_idx: 0,
+                custom_focus_set_at_ms: 0,
+                has_narrative_in_current_phase: false,
+                has_new_thinking_since_last_tool: false,
+                completed_tools_in_prev_batch: 0,
+                last_completed_tool_label: None,
+                last_completed_digest: None,
+                tool_start_times: HashMap::new(),
                 heartbeat_abort: None,
             },
         );
@@ -492,6 +561,7 @@ impl RuntimeEventBus {
                             phase: entry.snapshot.phase,
                             phase_label: entry.snapshot.phase_label.clone(),
                             phase_detail: entry.snapshot.phase_detail.clone(),
+                            focus_text: entry.snapshot.focus_text.clone(),
                             step_index: entry.snapshot.step_index,
                             elapsed_ms: elapsed,
                             idle_ms: idle,
@@ -542,8 +612,11 @@ impl RuntimeEventBus {
             entry.snapshot.phase_detail = if detail_s.trim().is_empty() {
                 phase.label_zh().to_string()
             } else {
-                detail_s
+                detail_s.clone()
             };
+            if !detail_s.trim().is_empty() && now.saturating_sub(entry.custom_focus_set_at_ms) > 2_500 {
+                entry.snapshot.focus_text = detail_s;
+            }
             entry.snapshot.last_activity_ms = now;
             entry.snapshot.elapsed_ms = now.saturating_sub(entry.snapshot.started_at_ms);
 
@@ -608,11 +681,24 @@ impl RuntimeEventBus {
                     entry.next_think_idx += 1;
                     let sid = format!("think_{idx}");
                     entry.snapshot.step_index = idx;
+                    if entry.completed_tools_in_prev_batch > 0 {
+                        entry.has_new_thinking_since_last_tool = true;
+                        entry.has_narrative_in_current_phase = false;
+                    }
                     entry.snapshot.phase_detail = if idx == 0 {
                         "思考规划中…".into()
                     } else {
                         format!("第 {} 段思考推理中…", idx + 1)
                     };
+                    if now.saturating_sub(entry.custom_focus_set_at_ms) > 2_500 {
+                        entry.snapshot.focus_text = if let Some(ref last_dig) = entry.last_completed_digest {
+                            format!("正在综合上一步结果（{last_dig}）推进下一阶段…")
+                        } else if idx == 0 {
+                            "正在理解需求并规划执行路径…".into()
+                        } else {
+                            format!("正在进行第 {} 阶段推理与决策…", idx + 1)
+                        };
+                    }
                     entry.snapshot.segments.push(TurnTimelineSegment::Thinking {
                         segment_id: sid.clone(),
                         step_index: idx,
@@ -636,8 +722,98 @@ impl RuntimeEventBus {
         (seg_id, step_idx)
     }
 
-    /// Seals any active `Thinking` segment, appends a chronological `Tool` segment, transitions state machine
-    /// to `DelegatingSubagents` or `ExecutingTools`, and emits `ToolCallStarted`.
+    /// Records an explicit Agent Harness `report_progress` update (Focus Headline + optional Stage Summary Narrative + optional Step Plan Checklist),
+    /// or an autonomous system milestone (e.g. Zero-Trust 4-View Verification / Geometry Self-Healing).
+    pub fn record_progress_update(
+        &self,
+        run_id: &str,
+        focus: &str,
+        narrative: Option<&str>,
+        steps: Option<Vec<PlanStepItem>>,
+        source: &str,
+        phase_badge: Option<&str>,
+    ) {
+        let ev_opt = {
+            let mut guard = self.active_runs.lock().unwrap();
+            let Some(entry) = guard.get_mut(run_id) else {
+                return;
+            };
+            let now = now_unix_ms();
+            entry.snapshot.last_activity_ms = now;
+            entry.snapshot.elapsed_ms = now.saturating_sub(entry.snapshot.started_at_ms);
+
+            // Seal any open thinking segment so the status narrative sits cleanly after the thought!
+            for seg in &mut entry.snapshot.segments {
+                if let TurnTimelineSegment::Thinking { finished, .. } = seg {
+                    *finished = true;
+                }
+            }
+
+            let clean_focus = focus.trim();
+            if !clean_focus.is_empty() {
+                entry.snapshot.focus_text = clean_focus.to_string();
+                entry.snapshot.phase_detail = clean_focus.to_string();
+                entry.custom_focus_set_at_ms = now;
+            }
+
+            let updated_steps = if let Some(st) = steps.filter(|v| !v.is_empty()) {
+                entry.snapshot.plan_steps = st.clone();
+                Some(st)
+            } else {
+                None
+            };
+
+            let narrative_seg = narrative
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|txt| {
+                    // Avoid duplicate narrative strings within the same turn
+                    let already_present = entry.snapshot.segments.iter().rev().take(8).any(|s| {
+                        matches!(s, TurnTimelineSegment::Narrative { text, .. } if text.trim() == txt)
+                    });
+                    if already_present {
+                        return None;
+                    }
+                    // If `report_progress` provided an explicit narrative, clear any redundant 1-line `live_text` preamble in this step
+                    let had_preamble = !entry.snapshot.live_text.trim().is_empty();
+                    if had_preamble {
+                        entry.snapshot.live_text.clear();
+                    }
+                    let nidx = entry.next_narrative_idx;
+                    entry.next_narrative_idx += 1;
+                    entry.has_narrative_in_current_phase = true;
+                    entry.has_new_thinking_since_last_tool = false;
+                    let seg = TurnTimelineSegment::Narrative {
+                        segment_id: format!("nar_{nidx}"),
+                        step_index: entry.snapshot.step_index,
+                        text: txt.to_string(),
+                        source: source.to_string(),
+                        phase_badge: phase_badge.map(ToOwned::to_owned),
+                    };
+                    entry.snapshot.segments.push(seg.clone());
+                    Some((seg, had_preamble))
+                });
+
+            let clear_live = narrative_seg.as_ref().is_some_and(|(_, had_p)| *had_p);
+            Some(StudioSseEvent::ProgressUpdated {
+                run_id: run_id.to_string(),
+                space_id: entry.snapshot.space_id,
+                conversation_id: entry.snapshot.conversation_id.clone(),
+                focus_text: entry.snapshot.focus_text.clone(),
+                narrative: narrative_seg.map(|(s, _)| s),
+                plan_steps: updated_steps,
+                clear_live_text: clear_live,
+            })
+        };
+
+        if let Some(ev) = ev_opt {
+            self.emit(ev);
+        }
+    }
+
+    /// Seals any active `Thinking` segment, automatically promotes any interim assistant commentary (`live_text`)
+    /// into a chronological `Narrative` segment (or synthesizes a stage transition summary when hopping across tool phases),
+    /// appends the `Tool` segment, and emits `ToolCallStarted`.
     pub fn record_tool_call_started(
         &self,
         run_id: &str,
@@ -647,7 +823,7 @@ impl RuntimeEventBus {
         arguments: &Value,
         is_subagent: bool,
     ) {
-        let (conv_id, phase_ev) = {
+        let (conv_id, progress_ev_opt, phase_ev) = {
             let mut guard = self.active_runs.lock().unwrap();
             let Some(entry) = guard.get_mut(run_id) else {
                 return;
@@ -655,12 +831,98 @@ impl RuntimeEventBus {
             let now = now_unix_ms();
             entry.snapshot.last_activity_ms = now;
             entry.snapshot.elapsed_ms = now.saturating_sub(entry.snapshot.started_at_ms);
+            entry.tool_start_times.insert(call_id.to_string(), now);
 
             // Seal any open thinking segment so the next reasoning burst starts a fresh segment!
             for seg in &mut entry.snapshot.segments {
                 if let TurnTimelineSegment::Thinking { finished, .. } = seg {
                     *finished = true;
                 }
+            }
+
+            let auto_focus = friendly_tool_focus_zh(tool_name, arguments);
+            if now.saturating_sub(entry.custom_focus_set_at_ms) > 3_000 {
+                entry.snapshot.focus_text = auto_focus.clone();
+            }
+
+            // 1. If the LLM streamed interim text (`live_text`) before calling this tool, promote it to a chronological Narrative
+            //    (unless `report_progress` ALREADY provided an explicit narrative for this exact phase)!
+            let mut progress_ev = None;
+            if !entry.snapshot.live_text.trim().is_empty() {
+                let commentary = std::mem::take(&mut entry.snapshot.live_text)
+                    .trim()
+                    .to_string();
+                if entry.has_narrative_in_current_phase {
+                    progress_ev = Some(StudioSseEvent::ProgressUpdated {
+                        run_id: run_id.to_string(),
+                        space_id: entry.snapshot.space_id,
+                        conversation_id: entry.snapshot.conversation_id.clone(),
+                        focus_text: entry.snapshot.focus_text.clone(),
+                        narrative: None,
+                        plan_steps: None,
+                        clear_live_text: true,
+                    });
+                } else {
+                    let nidx = entry.next_narrative_idx;
+                    entry.next_narrative_idx += 1;
+                    entry.has_narrative_in_current_phase = true;
+                    entry.has_new_thinking_since_last_tool = false;
+                    let nseg = TurnTimelineSegment::Narrative {
+                        segment_id: format!("nar_{nidx}"),
+                        step_index: entry.snapshot.step_index,
+                        text: commentary,
+                        source: "commentary".into(),
+                        phase_badge: Some("阶段说明".into()),
+                    };
+                    entry.snapshot.segments.push(nseg.clone());
+                    progress_ev = Some(StudioSseEvent::ProgressUpdated {
+                        run_id: run_id.to_string(),
+                        space_id: entry.snapshot.space_id,
+                        conversation_id: entry.snapshot.conversation_id.clone(),
+                        focus_text: entry.snapshot.focus_text.clone(),
+                        narrative: Some(nseg),
+                        plan_steps: None,
+                        clear_live_text: true,
+                    });
+                }
+            } else if entry.completed_tools_in_prev_batch > 0
+                && entry.has_new_thinking_since_last_tool
+                && !entry.has_narrative_in_current_phase
+            {
+                // 2. Auto-synthesize a concise 1-sentence Stage Summary if a silent model hopped to a new tool phase!
+                let prev_summary = match (
+                    entry.last_completed_tool_label.as_deref(),
+                    entry.last_completed_digest.as_deref(),
+                ) {
+                    (Some(lbl), Some(dig)) if !dig.is_empty() => format!("已完成{lbl}（{dig}）"),
+                    (Some(lbl), _) => format!("已完成{lbl}"),
+                    _ => "上一阶段执行完毕".to_string(),
+                };
+                let next_action = auto_focus
+                    .strip_prefix("正在")
+                    .unwrap_or(&auto_focus);
+                let auto_text = format!("{prev_summary}，接下来{next_action}。");
+                let nidx = entry.next_narrative_idx;
+                entry.next_narrative_idx += 1;
+                entry.has_narrative_in_current_phase = true;
+                entry.has_new_thinking_since_last_tool = false;
+                let nseg = TurnTimelineSegment::Narrative {
+                    segment_id: format!("nar_{nidx}"),
+                    step_index: entry.snapshot.step_index,
+                    text: auto_text,
+                    source: "auto_summary".into(),
+                    phase_badge: Some("阶段小结".into()),
+                };
+                entry.snapshot.segments.push(nseg.clone());
+                progress_ev = Some(StudioSseEvent::ProgressUpdated {
+                    run_id: run_id.to_string(),
+                    space_id: entry.snapshot.space_id,
+                    conversation_id: entry.snapshot.conversation_id.clone(),
+                    focus_text: entry.snapshot.focus_text.clone(),
+                    narrative: Some(nseg),
+                    plan_steps: None,
+                    clear_live_text: false,
+                });
             }
 
             let next_phase = if is_subagent {
@@ -672,7 +934,7 @@ impl RuntimeEventBus {
             };
             entry.snapshot.phase = next_phase;
             entry.snapshot.phase_label = next_phase.label_zh().to_string();
-            entry.snapshot.phase_detail = format!("{} · {}", next_phase.label_zh(), tool_name);
+            entry.snapshot.phase_detail = entry.snapshot.focus_text.clone();
 
             entry.snapshot.segments.push(TurnTimelineSegment::Tool {
                 id: call_id.to_string(),
@@ -680,6 +942,8 @@ impl RuntimeEventBus {
                 arguments: arguments.clone(),
                 status: "running".into(),
                 progress: None,
+                digest: None,
+                elapsed_ms: None,
                 output_preview: None,
             });
 
@@ -692,9 +956,12 @@ impl RuntimeEventBus {
                 phase_detail: entry.snapshot.phase_detail.clone(),
                 step_index: entry.snapshot.step_index,
             };
-            (entry.snapshot.conversation_id.clone(), pev)
+            (entry.snapshot.conversation_id.clone(), progress_ev, pev)
         };
 
+        if let Some(pev) = progress_ev_opt {
+            self.emit(pev);
+        }
         self.emit(phase_ev);
         self.emit(StudioSseEvent::ToolCallStarted {
             run_id: run_id.to_string(),
@@ -741,7 +1008,8 @@ impl RuntimeEventBus {
         failed: bool,
         output_preview: &str,
     ) {
-        let conv_id = {
+        let digest = summarize_tool_output_digest(tool_name, failed, output_preview);
+        let (conv_id, tool_elapsed) = {
             let mut guard = self.active_runs.lock().unwrap();
             let Some(entry) = guard.get_mut(run_id) else {
                 return;
@@ -749,20 +1017,36 @@ impl RuntimeEventBus {
             let now = now_unix_ms();
             entry.snapshot.last_activity_ms = now;
             entry.snapshot.elapsed_ms = now.saturating_sub(entry.snapshot.started_at_ms);
+            let dur_opt = entry
+                .tool_start_times
+                .remove(call_id)
+                .map(|st| now.saturating_sub(st));
+            if tool_name != "report_progress" {
+                entry.has_narrative_in_current_phase = false;
+            }
+            if !failed && tool_name != "report_progress" {
+                entry.completed_tools_in_prev_batch += 1;
+                entry.last_completed_tool_label = Some(short_tool_noun_zh(tool_name));
+                entry.last_completed_digest = digest.clone();
+            }
             for seg in &mut entry.snapshot.segments {
                 if let TurnTimelineSegment::Tool {
                     id,
                     status,
+                    digest: dig_slot,
+                    elapsed_ms: dur_slot,
                     output_preview: out_p,
                     ..
                 } = seg
                     && id == call_id
                 {
                     *status = if failed { "failed".into() } else { "completed".into() };
+                    *dig_slot = digest.clone();
+                    *dur_slot = dur_opt;
                     *out_p = Some(output_preview.to_string());
                 }
             }
-            entry.snapshot.conversation_id.clone()
+            (entry.snapshot.conversation_id.clone(), dur_opt)
         };
         self.emit(StudioSseEvent::ToolCallFinished {
             run_id: run_id.to_string(),
@@ -771,6 +1055,8 @@ impl RuntimeEventBus {
             call_id: call_id.to_string(),
             tool_name: tool_name.to_string(),
             failed,
+            digest,
+            elapsed_ms: tool_elapsed,
             output_preview: output_preview.to_string(),
         });
     }
@@ -802,6 +1088,16 @@ impl RuntimeEventBus {
 
     /// Extracts the sealed chronological `Vec<TurnTimelineSegment>` for database persistence at turn end.
     pub fn snapshot_timeline_segments(&self, run_id: &str) -> Vec<TurnTimelineSegment> {
+        self.finalize_and_snapshot_timeline_segments(run_id, false)
+    }
+
+    /// Seals all open `Thinking` segments, optionally promotes remaining `in_progress` checklist items to `done`
+    /// on successful turn completion, and embeds `TurnTimelineSegment::Plan` at the head of the persisted timeline!
+    pub fn finalize_and_snapshot_timeline_segments(
+        &self,
+        run_id: &str,
+        mark_remaining_steps_done: bool,
+    ) -> Vec<TurnTimelineSegment> {
         let mut guard = self.active_runs.lock().unwrap();
         let Some(entry) = guard.get_mut(run_id) else {
             return Vec::new();
@@ -811,7 +1107,21 @@ impl RuntimeEventBus {
                 *finished = true;
             }
         }
-        entry.snapshot.segments.clone()
+        if mark_remaining_steps_done {
+            for item in &mut entry.snapshot.plan_steps {
+                if item.status == "in_progress" || item.status == "pending" {
+                    item.status = "done".to_string();
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(entry.snapshot.segments.len() + 1);
+        if !entry.snapshot.plan_steps.is_empty() {
+            out.push(TurnTimelineSegment::Plan {
+                steps: entry.snapshot.plan_steps.clone(),
+            });
+        }
+        out.extend(entry.snapshot.segments.iter().cloned());
+        out
     }
 
     /// Lists all active in-flight runs across all spaces and conversations (for `/api/bootstrap`,
@@ -891,6 +1201,254 @@ impl RuntimeEventBus {
     }
 }
 
+pub fn short_tool_noun_zh(tool_name: &str) -> String {
+    match tool_name {
+        "web_search" => "多源联网检索".into(),
+        "docs_lookup" => "在线技术文档查阅".into(),
+        "web_extract" => "网页正文提取".into(),
+        "download_file" | "subagent_download_file" => "资源文件下载".into(),
+        "inspect_media" | "subagent_inspect_media" => "多模态媒体检视".into(),
+        "rattle_prove_and_compile"
+        | "subagent_rattle_prove_and_compile"
+        | "prover_compile_rattle_on_colab" => "Colab Rattle/AnTT 证明与编译".into(),
+        "evaluate_workspace_script" => "几何流形编译与画布更新".into(),
+        "execute_ptc_js" | "run_ptc_batch" => "PTC 参数化程序求解".into(),
+        "preview_animation_filmstrip" => "多帧动画分镜与碰撞校验".into(),
+        "render_animation_video" => "本机 GPU 动画短片合成".into(),
+        "load_skill" => "领域技能装载".into(),
+        "load_progressive_domain_spec" => "领域规范查阅".into(),
+        "spawn_subagent" => "专职子智能体委派".into(),
+        "spawn_parallel_subagents" => "并行子智能体协作".into(),
+        "run_adversarial_verifier" => "四视图对抗终审".into(),
+        "dispatch_colab_master_render" => "FastColab 云端主渲染调度".into(),
+        other => format!("工具 {other}"),
+    }
+}
+
+pub fn friendly_tool_focus_zh(tool_name: &str, args: &Value) -> String {
+    match tool_name {
+        "web_search" => {
+            let q = args.get("query").and_then(Value::as_str).unwrap_or("").trim();
+            if q.is_empty() {
+                "正在执行多源联网检索与网页精读".into()
+            } else {
+                format!("正在多源检索「{q}」并提取核心网页正文")
+            }
+        }
+        "docs_lookup" => {
+            let lib = args
+                .get("library_or_topic")
+                .and_then(Value::as_str)
+                .unwrap_or("文档");
+            format!("正在查阅 {lib} 在线技术规范")
+        }
+        "web_extract" => "正在使用 WebXtract 提取目标网页结构化正文".into(),
+        "download_file" | "subagent_download_file" => "正在下载外部资源文件至项目工作区".into(),
+        "inspect_media" | "subagent_inspect_media" => {
+            let src = args.get("source").and_then(Value::as_str).unwrap_or("preview");
+            format!("正在多模态检视媒体资产 ({src})")
+        }
+        "rattle_prove_and_compile"
+        | "subagent_rattle_prove_and_compile"
+        | "prover_compile_rattle_on_colab" => {
+            let preset = args.get("preset").and_then(Value::as_str).unwrap_or("custom");
+            format!("正在 Colab 实机核验 AnTT 定理并编译 Rattle 内核 ({preset})")
+        }
+        "evaluate_workspace_script" => "正在编译 3D 几何流形、校验水密拓扑并更新画布".into(),
+        "execute_ptc_js" | "run_ptc_batch" => "正在运行 JavaScript PTC 参数化几何求解".into(),
+        "preview_animation_filmstrip" => "正在渲染多帧动画分镜条并执行连续碰撞校验".into(),
+        "render_animation_video" => "正在调用本机 GPU 渲染多帧动画视频".into(),
+        "load_skill" => {
+            let nm = args.get("name").and_then(Value::as_str).unwrap_or("");
+            format!("正在装载技能规范 {nm}")
+        }
+        "load_progressive_domain_spec" => {
+            let tp = args.get("topic").and_then(Value::as_str).unwrap_or("core");
+            format!("正在读取 {tp} 领域语法与工程约束")
+        }
+        "spawn_subagent" => {
+            let title = args
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("专职子任务");
+            format!("正在协同子智能体推进「{title}」")
+        }
+        "spawn_parallel_subagents" => "正在并行调度多个专职子智能体协同执行".into(),
+        "run_adversarial_verifier" => "正在执行四视图零信任对抗终审".into(),
+        _ => format!("正在执行 {}", short_tool_noun_zh(tool_name)),
+    }
+}
+
+/// Deterministically extracts a crisp 1-line human-readable engineering digest from a tool's output preview
+/// (`0` extra LLM latency; surfaces key results right on collapsed tool rows!).
+pub fn summarize_tool_output_digest(
+    tool_name: &str,
+    failed: bool,
+    output_preview: &str,
+) -> Option<String> {
+    if failed {
+        return Some("执行异常 · 已反馈重试".into());
+    }
+    let trimmed = output_preview.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        match tool_name {
+            "evaluate_workspace_script" => {
+                let wt = v
+                    .get("watertight_ok")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let parts = v
+                    .get("parts")
+                    .and_then(Value::as_array)
+                    .map(|a| a.len())
+                    .or_else(|| v.get("part_count").and_then(Value::as_u64).map(|n| n as usize));
+                let mut out = vec![if wt { "WT=ok 闭合流形".to_string() } else { "存在非水密边".to_string() }];
+                if let Some(p) = parts.filter(|&n| n > 0) {
+                    out.push(format!("{p} 部件"));
+                }
+                if let Some(phi) = v
+                    .get("potential_score")
+                    .or_else(|| v.get("phi_total"))
+                    .and_then(Value::as_f64)
+                    && phi.abs() >= 0.005
+                {
+                    out.push(format!("Φ={phi:.2}"));
+                }
+                return Some(out.join(" · "));
+            }
+            "web_search" => {
+                let hits = v
+                    .get("results")
+                    .and_then(Value::as_array)
+                    .map(|a| a.len())
+                    .or_else(|| v.get("total_results").and_then(Value::as_u64).map(|n| n as usize))
+                    .unwrap_or(0);
+                let extracts = v
+                    .get("results")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter(|item| {
+                                item.get("extracted_markdown")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|s| !s.is_empty())
+                                    || item
+                                        .get("deep_excerpt")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|s| !s.is_empty())
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0);
+                if hits > 0 {
+                    return Some(if extracts > 0 {
+                        format!("命中 {hits} 条 · 精读 {extracts} 篇")
+                    } else {
+                        format!("命中 {hits} 条结果")
+                    });
+                }
+            }
+            "web_extract" => {
+                let chars = v
+                    .get("char_count")
+                    .and_then(Value::as_u64)
+                    .or_else(|| {
+                        v.get("markdown")
+                            .and_then(Value::as_str)
+                            .map(|s| s.chars().count() as u64)
+                    })
+                    .unwrap_or(0);
+                if chars > 0 {
+                    return Some(format!("提取 {chars} 字正文"));
+                }
+            }
+            "download_file" | "subagent_download_file" => {
+                let fname = v.get("filename").and_then(Value::as_str).unwrap_or("文件");
+                let kb = v
+                    .get("size_bytes")
+                    .and_then(Value::as_u64)
+                    .map(|b| (b as f64) / 1024.0)
+                    .unwrap_or(0.0);
+                return Some(if kb > 0.0 {
+                    format!("{fname} · {kb:.1} KB")
+                } else {
+                    format!("已下载 {fname}")
+                });
+            }
+            "inspect_media" | "subagent_inspect_media" => {
+                let m = v
+                    .get("model_used")
+                    .and_then(Value::as_str)
+                    .unwrap_or("多模态");
+                return Some(format!("检视完成 · {m}"));
+            }
+            "rattle_prove_and_compile"
+            | "subagent_rattle_prove_and_compile"
+            | "prover_compile_rattle_on_colab" => {
+                let antt_ok = v
+                    .pointer("/antt_verification/passed")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let cmp_ms = v
+                    .pointer("/rattle_compilation/compile_ms")
+                    .and_then(Value::as_u64);
+                let warm = v
+                    .pointer("/colab_orchestration/warm_websocket_reused")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let mut parts = vec![if antt_ok {
+                    "AnTT 定理通过".to_string()
+                } else {
+                    "已返回校验报告".to_string()
+                }];
+                if let Some(ms) = cmp_ms {
+                    parts.push(format!("编译 {ms}ms"));
+                }
+                if warm {
+                    parts.push("WS 热复用".into());
+                }
+                return Some(parts.join(" · "));
+            }
+            "spawn_subagent" => {
+                let steps = v.get("steps_taken").and_then(Value::as_u64).unwrap_or(0);
+                return Some(if steps > 0 {
+                    format!("已完成 · {steps} 步")
+                } else {
+                    "子任务已汇总".into()
+                });
+            }
+            "spawn_parallel_subagents" => {
+                let cnt = v.get("parallel_count").and_then(Value::as_u64).unwrap_or(0);
+                if cnt > 0 {
+                    return Some(format!("{cnt} 个子智能体已完成"));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Fallback heuristic on truncated JSON or plain-text previews
+    if tool_name == "evaluate_workspace_script" {
+        if trimmed.contains("WT=ok") || trimmed.contains("\"watertight_ok\":true") || trimmed.contains("\"watertight_ok\": true") {
+            return Some("WT=ok 闭合流形".into());
+        }
+    } else if tool_name == "web_search" {
+        let url_hits = trimmed.matches("\"url\"").count();
+        if url_hits > 0 {
+            return Some(format!("检索命中 {url_hits}+ 条来源"));
+        }
+    } else if tool_name == "load_skill" || tool_name == "load_progressive_domain_spec" {
+        return Some("规范已载入".into());
+    } else if tool_name == "inspect_media" || tool_name == "subagent_inspect_media" {
+        return Some("多模态视觉检视完成".into());
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -945,5 +1503,89 @@ mod tests {
         assert!(matches!(&snap.segments[0], TurnTimelineSegment::Thinking { segment_id, finished: true, .. } if segment_id == "think_0"));
         assert!(matches!(&snap.segments[1], TurnTimelineSegment::Tool { name, status, .. } if name == "load_skill" && status == "completed"));
         assert!(matches!(&snap.segments[2], TurnTimelineSegment::Thinking { segment_id, finished: false, .. } if segment_id == "think_1"));
+    }
+
+    #[tokio::test]
+    async fn progress_updates_interim_commentary_and_tool_digests_interleave_cleanly() {
+        let bus = Arc::new(RuntimeEventBus::new());
+        let (_cancelled, _notes, _guard) = bus.register_run_with_lifecycle(
+            "run_prog_1",
+            1,
+            "conv_prog",
+            "deepseek-v4.1-flash",
+            "Auto",
+            RunStatePhase::Planning,
+        );
+
+        bus.record_reasoning_delta("run_prog_1", "DirectorBunny", "规划三步水密茶具建模。");
+        bus.record_progress_update(
+            "run_prog_1",
+            "构建圆角胡桃木底座与青瓷杯体",
+            Some("已确定茶盘与杯体比例参数，开始编译水密 CSG 几何流形。"),
+            Some(vec![
+                PlanStepItem {
+                    title: "构建胡桃木底座与青瓷茶杯流形".into(),
+                    status: "in_progress".into(),
+                },
+                PlanStepItem {
+                    title: "检视预览光照并完成四视图终审".into(),
+                    status: "pending".into(),
+                },
+            ]),
+            "agent",
+            Some("阶段进展"),
+        );
+
+        bus.record_tool_call_started(
+            "run_prog_1",
+            "DirectorBunny",
+            "call_eval_1",
+            "evaluate_workspace_script",
+            &json!({ "render_preview": true }),
+            false,
+        );
+        bus.record_tool_call_finished(
+            "run_prog_1",
+            "DirectorBunny",
+            "call_eval_1",
+            "evaluate_workspace_script",
+            false,
+            r#"{"ok":true,"watertight_ok":true,"part_count":3,"potential_score":0.96}"#,
+        );
+
+        // Next step: model emits interim prose commentary before calling `inspect_media`!
+        bus.record_text_delta(
+            "run_prog_1",
+            "DirectorBunny",
+            "水密流形已就绪，现在检视预览图的釉面高光与曝光。",
+        );
+        bus.record_tool_call_started(
+            "run_prog_1",
+            "DirectorBunny",
+            "call_insp_2",
+            "inspect_media",
+            &json!({ "source": "preview" }),
+            false,
+        );
+        bus.record_tool_call_finished(
+            "run_prog_1",
+            "DirectorBunny",
+            "call_insp_2",
+            "inspect_media",
+            false,
+            r#"{"ok":true,"model_used":"gemini-2.5-flash"}"#,
+        );
+
+        // Final deliverable text should NOT contain the earlier interim commentary!
+        bus.record_text_delta("run_prog_1", "DirectorBunny", "## 茶具建模已完成");
+        let snap = bus.active_run_for_conversation("conv_prog").unwrap();
+        assert_eq!(snap.live_text, "## 茶具建模已完成");
+
+        let sealed = bus.finalize_and_snapshot_timeline_segments("run_prog_1", true);
+        // [0] Plan (both steps auto-promoted to done!), [1] Thinking, [2] Narrative (agent), [3] Tool (with WT=ok digest), [4] Narrative (commentary), [5] Tool (inspect_media)
+        assert!(matches!(&sealed[0], TurnTimelineSegment::Plan { steps } if steps.len() == 2 && steps.iter().all(|s| s.status == "done")));
+        assert!(matches!(&sealed[2], TurnTimelineSegment::Narrative { source, .. } if source == "agent"));
+        assert!(matches!(&sealed[3], TurnTimelineSegment::Tool { digest: Some(d), .. } if d.contains("WT=ok") && d.contains("3 部件")));
+        assert!(matches!(&sealed[4], TurnTimelineSegment::Narrative { source, text, .. } if source == "commentary" && text.contains("检视预览图")));
     }
 }

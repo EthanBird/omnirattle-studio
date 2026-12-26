@@ -236,13 +236,13 @@ impl StudioStore {
     }
 
     fn seed_defaults_if_empty(&self) -> Result<(), String> {
-        let default_3d_script = r##"render(frames=72, fps=24, size=(640, 640), spp=32)
+        let default_3d_script = r##"render(frames=1, size=(640, 640), spp=32)
 vase = revolve(spline([(0,0), (0.052,0), (0.092,0.06), (0.062,0.18), (0.038,0.24), (0.048,0.28)], 8), segs=64)
   | shell(0.0035) | smooth() | mat("ceramic", color="#7ba4d0")
-ring = torus(0.054, 0.005, at=(0, 0, 0.145)) | rot(0, 0, 120*t) | mat("gold", roughness=0.18)
+ring = torus(0.054, 0.005, at=(0, 0, 0.145)) | mat("gold", roughness=0.18)
 table = box(0.65, 0.65, 0.035, z0=-0.035) | bevel(vertical, 0.015, segs=4) | mat("walnut", roughness=0.62)
 world(physical=2, sun=(-0.55, -1.0, 0.38))
-camera((0.48*cos(0.4*t), -0.48*sin(0.4*t) - 0.35, 0.34), (0, 0, 0.12), fov=38)"##;
+camera((0.48, -0.52, 0.34), (0, 0, 0.12), fov=38)"##;
 
         let default_tracks = json!([
             {
@@ -591,8 +591,8 @@ test "damped spring converges monotonically in energy" (seed: u64, mut tape: std
     assert!(p1 > 0.0 && p1 < 1.5);
     assert!(v1.is_finite());
 }"##,
-            _ => r##"render(frames=48, fps=24, size=(640, 640), spp=32)
-sculpture = torus(0.14, 0.038, at=(0, 0, 0.18)) | rot(35, 180*t, 0) | mat("gold", roughness=0.18)
+            _ => r##"render(frames=1, size=(640, 640), spp=32)
+sculpture = torus(0.14, 0.038, at=(0, 0, 0.18)) | rot(35, 18, 0) | mat("gold", roughness=0.18)
 pedestal = cyl(0.12, 0.04, z0=0) | bevel(top_rim, 0.006, segs=4) | mat("marble", color="#e2e8f0")
 floor = box(0.9, 0.9, 0.03, z0=-0.03) | mat("walnut", roughness=0.65)
 world(physical=2, sun=(-0.5, -0.9, 0.45))

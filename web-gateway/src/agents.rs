@@ -11,7 +11,9 @@
 use crate::codex_provider::build_provider_target;
 use crate::ptc_js::{PtcJsHostContext, run_ptc_javascript_sandbox};
 use crate::routing::{DynamicRoutingPolicy, RoleBinding, is_certified_aesthetic_frontier_model};
-use crate::runtime_bus::{RunStatePhase, RuntimeEventBus, StudioSseEvent, TurnTimelineSegment};
+use crate::runtime_bus::{
+    PlanStepItem, RunStatePhase, RuntimeEventBus, StudioSseEvent, TurnTimelineSegment,
+};
 use crate::store::{
     BunnyTaskRecord, ColabJobRecord, DecryptedProviderAuth, StudioStore,
 };
@@ -81,7 +83,6 @@ pub struct StudioRuntimeState {
     pub workspace_root: PathBuf,
     pub artifacts_dir: PathBuf,
     pub vendor_bob_dir: PathBuf,
-    pub colab_dispatcher_py: PathBuf,
     pub subagent_sessions: Mutex<HashMap<String, ActiveSubagentSession>>,
     pub subagent_waiters: Mutex<HashMap<String, Arc<Notify>>>,
 }
@@ -658,7 +659,8 @@ impl Agent for AestheticSculptorAgent {
             "1. Design harmonious real-world proportions, crisp bevels/fillets, physical `world(physical=..., sun=...)` or studio area lights, and rich PBR `mat(...)`.\n",
             "2. Overlapping solids must penetrate slightly or join via `add()` so `WT=ok` holds with zero hover-gaps and zero coplanar Z-fighting.\n",
             "3. Cutters in `cut()` must pass completely through walls.\n",
-            "4. Call `sculptor_load_bob_spec` if you need exact Bob syntax, and always verify with `evaluate_modeling_script` until `ok == true` and `watertight_ok == true`."
+            "4. Static vs. Animated 3D Rule: For static 3D modeling requests (when no animation/motion is requested), ALWAYS use `render(frames=1, size=(640, 640), spp=32)` with a fixed `camera(...)` and static transforms — NEVER add `rot(..., t)` turntable spinning or orbiting camera unless animation was requested!\n",
+            "5. Call `sculptor_load_bob_spec` if you need exact Bob syntax, and always verify with `evaluate_modeling_script` until `ok == true` and `watertight_ok == true`."
         )
         .into()
     }
@@ -875,6 +877,37 @@ async fn prover_audit_invariants(
     }
 }
 
+/// Prove AnTT cubical theorems (`antt check --no-cache`) and compile/run Rattle `.rt` code on live Google Colab Linux (`x86_64-linux`).
+#[ai::tool]
+async fn prover_compile_rattle_on_colab(
+    agent: &RattleFormalProverAgent,
+    ctx: ToolContext,
+    /// Preset (`"watertight-raytracer"`, `"rattle-arena"`, `"kinematics-ccd"`, or `"custom"`).
+    preset: Option<String>,
+    /// Optional custom Rattle `.rt` code when `preset` is `"custom"`.
+    rattle_code: Option<String>,
+    /// Optional custom AnTT `.antt` cubical specification & proof code when `preset` is `"custom"`.
+    antt_code: Option<String>,
+) -> laravel::Result<Value> {
+    ctx.progress("Running Anthropic `antt check --no-cache` + Rattle `.rt` native Linux build on Google Colab...");
+    crate::rattle_colab::verify_and_run_rattle_module(
+        &agent.state.workspace_root,
+        &agent.state.artifacts_dir,
+        &crate::rattle_colab::RattleVerifyRequest {
+            preset,
+            rattle_code,
+            antt_code,
+            nf_terms: Vec::new(),
+            backend: Some("colab".into()),
+            colab_tier: Some("T4".into()),
+            keep_warm_sec: Some(240),
+            space_id: agent.space_id,
+        },
+    )
+    .await
+    .map_err(|e| laravel::abort_with(422, e))
+}
+
 #[ai::agent]
 impl Agent for RattleFormalProverAgent {
     fn instructions(&self) -> String {
@@ -882,6 +915,7 @@ impl Agent for RattleFormalProverAgent {
             "You are the OmniRattle Formal Proof & Algebraic Invariant Specialist.\n",
             "Compute exact involute gear center distances `m*(z1+z2)/2`, thread tolerances, ",
             "manifold watertightness repairs, quaternion unit-norm bounds, and Rattle `AnTT` goal closures.\n",
+            "Use `prover_compile_rattle_on_colab` to verify real `.antt` theorems (`antt check --no-cache`) and compile/run `.rt` kernels on live Google Colab Linux.\n",
             "Never suggest `proved = False`, `unproved`, or `axioms`."
         )
         .into()
@@ -900,7 +934,7 @@ impl Agent for RattleFormalProverAgent {
     }
 
     fn tools(&self) -> Tools<Self> {
-        ai::tools![prover_audit_invariants]
+        ai::tools![prover_audit_invariants, prover_compile_rattle_on_colab]
     }
 
     fn stop_when(&self) -> Vec<Stop> {
@@ -1523,23 +1557,119 @@ async fn load_progressive_domain_spec(
         .map_err(|e| laravel::abort_with(422, e))
 }
 
-/// Search the live internet (`web_search`) across DuckDuckGo, Bing, GitHub REST, Wikipedia, and optional Tavily API for real-world dimensions, standards, libraries, or facts.
+/// Deep federated live internet search (`web_search`) across 8 engines (Bing EN/ZH, Baidu, DuckDuckGo, GitHub, StackOverflow, Wikipedia full extracts, arXiv, and optional Tavily/Brave) WITH automatic parallel `taehnkim/webxtract` full-page reading of the top hits!
 #[ai::tool]
 async fn web_search(
     agent: &DirectorBunnyAgent,
     ctx: ToolContext,
-    /// Search query keywords (e.g. `"ISO M8 thread pitch dimensions mm"` or `"Three.js AgXToneMapping documentation"`).
+    /// Search query keywords (e.g. `"ISO M8 thread pitch dimensions mm"` or `"anthropics rattle language AnTT"`).
     query: String,
-    /// Maximum results to return (`1..=15`, default `6`).
+    /// Maximum results to return (`1..=15`, default `8`).
     max_results: Option<usize>,
     /// Optional domain filter (e.g. `"github.com"` or `"threejs.org"`).
     domain_filter: Option<String>,
+    /// Number of top search hits (`0..=4`, default `3`) to automatically deep-read in parallel via `taehnkim/webxtract` + GitHub Raw fast-path.
+    deep_read_top_k: Option<usize>,
 ) -> laravel::Result<Value> {
-    let _ = agent;
-    ctx.progress(format!("Searching live web for '{}'...", query));
-    crate::web_intel::web_search_live(&query, max_results.unwrap_or(6), domain_filter.as_deref())
-        .await
-        .map_err(|e| laravel::abort_with(422, e))
+    ctx.progress(format!("Deep-searching live web & extracting top pages for '{}'...", query));
+    crate::web_intel::web_search_deep(
+        Some(&agent.state.workspace_root),
+        &query,
+        max_results.unwrap_or(8),
+        domain_filter.as_deref(),
+        deep_read_top_k.unwrap_or(3),
+    )
+    .await
+    .map_err(|e| laravel::abort_with(422, e))
+}
+
+/// Download any external file (`download_file` — reference image, `.glb`/`.stl`/`.obj` 3D mesh, `.mp4`/`.wav`/`.mp3` media, PDF datasheet, JSON/CSV, or ZIP archive) into `storage/downloads/space_{id}/` with SHA-256 verification and MIME/dimension/ffprobe inspection!
+#[ai::tool]
+async fn download_file(
+    agent: &DirectorBunnyAgent,
+    ctx: ToolContext,
+    /// External `http://` or `https://` URL to download (GitHub `/blob/` URLs are automatically rewritten to raw binary content).
+    url: String,
+    /// Optional filename to save as inside `storage/downloads/space_{id}/` (e.g. `"reference_teapot.png"` or `"clip.mp4"`).
+    save_as: Option<String>,
+) -> laravel::Result<Value> {
+    ctx.progress(format!("Downloading file from '{}'...", url));
+    let rep = crate::web_intel::download_file_to_workspace(
+        &agent.state.workspace_root,
+        agent.space_id,
+        &url,
+        save_as.as_deref(),
+        None,
+    )
+    .await
+    .map_err(|e| laravel::abort_with(422, e))?;
+    Ok(serde_json::to_value(rep).unwrap_or_else(|_| json!({ "ok": false })))
+}
+
+/// View and analyze an image, 3D render, video animation, or audio file (`inspect_media`) using model modality capability tags (`image` / `video` / `audio`) + deterministic exposure, keyframe-storyboard, and audio dBFS/spectrogram telemetry!
+#[ai::tool]
+async fn inspect_media(
+    agent: &DirectorBunnyAgent,
+    ctx: ToolContext,
+    /// Target media to inspect: `"preview"` (current 3D ray-traced render), `"contact_sheet"` (2x2 4-view render), `"filmstrip"` (6-frame animation sheet), `"video"` (rendered `.mp4`), a downloaded/uploaded filename or `/downloads/...` / `/uploads/...` path, or an `https://...` URL.
+    source: String,
+    /// Specific visual/video/audio question or inspection goal (e.g. `"Check lighting exposure, celadon glaze color, and framing"`).
+    question: Option<String>,
+    /// When `true` (default), if the active coordinator model lacks the required modality tag (`image`/`video`/`audio`), automatically delegates inspection to a connected multimodal model in the Vault whose tags match.
+    allow_multimodal_delegate: Option<bool>,
+) -> laravel::Result<Value> {
+    ctx.progress(format!("Inspecting media '{}' with modality-tag routing...", source));
+    crate::modality::inspect_workspace_media(
+        &agent.state.workspace_root,
+        &agent.state.vendor_bob_dir,
+        &agent.state.artifacts_dir,
+        &agent.state.store,
+        agent.space_id,
+        &agent.auth,
+        &agent.binding.model_id,
+        &source,
+        question.as_deref(),
+        allow_multimodal_delegate.unwrap_or(true),
+    )
+    .await
+    .map_err(|e| laravel::abort_with(422, e))
+}
+
+/// Prove AnTT (`.antt`) cubical dependent-type theorems (`antt check --no-cache`) and compile + execute Rattle (`.rt`) 3D manifold / ray-tracing / arena kernels natively on live Google Colab `x86_64-linux`!
+#[ai::tool]
+async fn rattle_prove_and_compile(
+    agent: &DirectorBunnyAgent,
+    ctx: ToolContext,
+    /// Built-in Rattle+AnTT kernel preset (`"watertight-raytracer"`, `"rattle-arena"`, `"kinematics-ccd"`) or `"custom"` when providing custom `rattle_code` / `antt_code`.
+    preset: Option<String>,
+    /// Custom Rattle `.rt` source code (`#![targets("x86_64-linux")]`, `#[total]`, `requires`, `ensures`, `fn main()`, `#[test]`).
+    rattle_code: Option<String>,
+    /// Custom AnTT `.antt` cubical specification and formal theorem proofs (`from Prim.Native.Nat use ...`, `omega`, `grind`, `refl`).
+    antt_code: Option<String>,
+    /// Execution fabric (`"colab"` default or `"auto"`).
+    backend: Option<String>,
+    /// Target Colab runtime tier (`"T4"` default, `"L4"`, `"G4"`, `"A100"`, `"H100"`, or `"CPU"`).
+    colab_tier: Option<String>,
+    /// Seconds to keep the Colab session warm for sub-3s consecutive Rattle/AnTT iterations (default `240`; `0` = immediate release).
+    keep_warm_sec: Option<u64>,
+) -> laravel::Result<Value> {
+    ctx.progress("Executing Anthropic `antt check --no-cache` + Rattle `.rt` native Linux build on Google Colab...");
+    crate::rattle_colab::verify_and_run_rattle_module(
+        &agent.state.workspace_root,
+        &agent.state.artifacts_dir,
+        &crate::rattle_colab::RattleVerifyRequest {
+            preset,
+            rattle_code,
+            antt_code,
+            nf_terms: Vec::new(),
+            backend: Some(backend.unwrap_or_else(|| "colab".into())),
+            colab_tier,
+            keep_warm_sec,
+            space_id: agent.space_id,
+        },
+    )
+    .await
+    .map_err(|e| laravel::abort_with(422, e))
 }
 
 /// Look up live online technical & library documentation (`docs_lookup`) via Context7 LLMs.txt, `docs.rs`, GitHub docs, and `taehnkim/webxtract` Markdown + code extraction.
@@ -2391,19 +2521,101 @@ async fn subagent_run_js_ptc(
     Ok(serde_json::to_value(rep).unwrap_or_else(|_| json!({ "ok": false })))
 }
 
-/// Live internet search (`subagent_web_search`) for real-world product dimensions, standards, libraries, or reference URLs.
+/// Deep federated live internet search (`subagent_web_search`) with automatic parallel `taehnkim/webxtract` full-page reading of top hits.
 #[ai::tool]
 async fn subagent_web_search(
     agent: &AutonomousSubagentWorker,
     /// Search query keywords.
     query: String,
-    /// Max results (`1..=10`, default `5`).
+    /// Max results (`1..=12`, default `6`).
     max_results: Option<usize>,
+    /// Number of top pages (`0..=3`, default `2`) to automatically extract via `taehnkim/webxtract`.
+    deep_read_top_k: Option<usize>,
 ) -> laravel::Result<Value> {
-    let _ = agent;
-    crate::web_intel::web_search_live(&query, max_results.unwrap_or(5), None)
-        .await
-        .map_err(|e| laravel::abort_with(422, e))
+    crate::web_intel::web_search_deep(
+        Some(&agent.state.workspace_root),
+        &query,
+        max_results.unwrap_or(6),
+        None,
+        deep_read_top_k.unwrap_or(2),
+    )
+    .await
+    .map_err(|e| laravel::abort_with(422, e))
+}
+
+/// Download a remote file (`subagent_download_file`) into `storage/downloads/space_{id}/`.
+#[ai::tool]
+async fn subagent_download_file(
+    agent: &AutonomousSubagentWorker,
+    /// External `http://` or `https://` URL to download.
+    url: String,
+    /// Optional save filename.
+    save_as: Option<String>,
+) -> laravel::Result<Value> {
+    let rep = crate::web_intel::download_file_to_workspace(
+        &agent.state.workspace_root,
+        agent.space_id,
+        &url,
+        save_as.as_deref(),
+        None,
+    )
+    .await
+    .map_err(|e| laravel::abort_with(422, e))?;
+    Ok(serde_json::to_value(rep).unwrap_or_else(|_| json!({ "ok": false })))
+}
+
+/// View and analyze an image, 3D render (`"preview"`, `"contact_sheet"`, `"filmstrip"`), video (`"video"`), or audio file using modality-tag routing (`subagent_inspect_media`).
+#[ai::tool]
+async fn subagent_inspect_media(
+    agent: &AutonomousSubagentWorker,
+    /// `"preview"`, `"contact_sheet"`, `"filmstrip"`, `"video"`, local filename, or `https://...` URL.
+    source: String,
+    /// Visual/video/audio inspection question.
+    question: Option<String>,
+) -> laravel::Result<Value> {
+    crate::modality::inspect_workspace_media(
+        &agent.state.workspace_root,
+        &agent.state.vendor_bob_dir,
+        &agent.state.artifacts_dir,
+        &agent.state.store,
+        agent.space_id,
+        &agent.auth,
+        &agent.binding.model_id,
+        &source,
+        question.as_deref(),
+        true,
+    )
+    .await
+    .map_err(|e| laravel::abort_with(422, e))
+}
+
+/// Prove AnTT `.antt` theorems and compile/execute Rattle `.rt` kernels on live Google Colab Linux (`subagent_rattle_prove_and_compile`).
+#[ai::tool]
+async fn subagent_rattle_prove_and_compile(
+    agent: &AutonomousSubagentWorker,
+    /// `"watertight-raytracer"`, `"rattle-arena"`, `"kinematics-ccd"`, or `"custom"`.
+    preset: Option<String>,
+    /// Custom `.rt` source when `preset` is `"custom"`.
+    rattle_code: Option<String>,
+    /// Custom `.antt` source when `preset` is `"custom"`.
+    antt_code: Option<String>,
+) -> laravel::Result<Value> {
+    crate::rattle_colab::verify_and_run_rattle_module(
+        &agent.state.workspace_root,
+        &agent.state.artifacts_dir,
+        &crate::rattle_colab::RattleVerifyRequest {
+            preset,
+            rattle_code,
+            antt_code,
+            nf_terms: Vec::new(),
+            backend: Some("colab".into()),
+            colab_tier: Some("T4".into()),
+            keep_warm_sec: Some(240),
+            space_id: agent.space_id,
+        },
+    )
+    .await
+    .map_err(|e| laravel::abort_with(422, e))
 }
 
 /// Live technical documentation lookup (`subagent_docs_lookup`) via Context7, `docs.rs`, GitHub, and `taehnkim/webxtract`.
@@ -2522,7 +2734,7 @@ impl Agent for AutonomousSubagentWorker {
         } else if role_lower.contains("prov") || role_lower.contains("math") {
             "Formal Invariant & Clearance Prover: Verify exact algebraic dimensions, clearances, manifold topology, and absence of volumetric penetrations."
         } else {
-            "3D & Engineering Specialist Subagent: Consult `subagent_read_spec` if needed, prefix intermediate CSG cutters/blanks with `_`, keep distinct-material parts separate (never `+` across materials), verify `WT=ok` with zero Z-fighting, and commit via `subagent_commit_script` if asked to build/modify."
+            "3D & Engineering Specialist Subagent: Consult `subagent_read_spec` if needed, prefix intermediate CSG cutters/blanks with `_`, keep distinct-material parts separate (never `+` across materials), verify `WT=ok` with zero Z-fighting, use static `render(frames=1, ...)` unless animation was requested (never add unrequested `rot(..., t)` spinning!), and commit via `subagent_commit_script` if asked to build/modify."
         };
         format!(
             "You are OmniRattle Subagent `{}` (Role: `{}`, Assignment: `{}`).\n{}\nKeep internal thinking concise and decisive—call your tool directly without over-deliberating, finish in <= 4 steps, and return a compact high-signal summary.",
@@ -2551,6 +2763,9 @@ impl Agent for AutonomousSubagentWorker {
             subagent_web_search,
             subagent_docs_lookup,
             subagent_web_extract,
+            subagent_download_file,
+            subagent_inspect_media,
+            subagent_rattle_prove_and_compile,
             subagent_inspect_geometry,
             subagent_preview_filmstrip,
             subagent_commit_script,
@@ -3111,29 +3326,77 @@ async fn wait_subagents(
     }))
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Schema)]
+pub struct PlanStepSpec {
+    /// Short imperative stage title in the user's language (2-8 words, e.g. `构建圆角胡桃木底座与青瓷杯体`, `校验水密拓扑与晨光预览`).
+    pub title: String,
+    /// Step status: `"pending"` | `"in_progress"` | `"done"` | `"skipped"` | `"failed"`.
+    pub status: String,
+}
+
+/// Update the user-facing live Focus Headline, Step Progress Checklist, and chronological Stage Summary / Status Narrative!
+/// ALWAYS call `report_progress` IN PARALLEL alongside the first real tool call of each major phase (never alone in a turn) so it adds ZERO extra turn latency!
+#[ai::tool]
+async fn report_progress(
+    agent: &DirectorBunnyAgent,
+    /// Concise live status headline in the user's language describing the current high-level phase (e.g. `正在构建青瓷茶具水密流形与物理晨光`).
+    focus: String,
+    /// 1-2 sentence Stage Summary / Status Narrative telling the user what concrete milestone or finding was just reached and what comes next.
+    narrative: Option<String>,
+    /// Optional ordered checklist of 3-7 high-level stages for multi-step tasks (send the full updated list as stages move from `pending` -> `in_progress` -> `done`).
+    steps: Option<Vec<PlanStepSpec>>,
+) -> laravel::Result<Value> {
+    // Note: `consume_director_stream` already records `report_progress` immediately in wire order on `Event::ToolCall`;
+    // `record_progress_update` deduplicates within the window so direct/subagent invocations also work safely.
+    let mapped_steps = steps.map(|list| {
+        list.into_iter()
+            .take(10)
+            .map(|s| PlanStepItem {
+                title: s.title,
+                status: s.status,
+            })
+            .collect::<Vec<_>>()
+    });
+    agent.state.event_bus.record_progress_update(
+        &agent.run_id,
+        &focus,
+        narrative.as_deref(),
+        mapped_steps,
+        "agent",
+        Some("阶段进展"),
+    );
+    Ok(json!({ "ok": true, "recorded": true }))
+}
+
 #[ai::agent]
 impl Agent for DirectorBunnyAgent {
     fn instructions(&self) -> String {
         // Strictly byte-identical static prefix across compaction window (`arXiv:2612.13801` §3.4)
         format!(
             concat!(
-                "You are DirectorBunny, the OmniRattle v0.4 Chief Engineering, Web-Connected Research & 3D Choreography AI Agent.\n",
+                "You are DirectorBunny, the OmniRattle v0.5 Chief Engineering, Multimodal Research, Rattle Formal Verification & 3D Choreography AI Agent.\n",
                 "Core Operating Principles:\n",
                 "1. Autonomous Subagent Orchestration (MiniMax Code & Codex Pattern): You decide dynamically when to work directly vs when to spawn isolated subagents!\n",
                 "   - For simple questions or single quick parameter edits, act directly.\n",
-                "   - For multi-part 3D/PCB/Blood designs, complex `@materials`/`@anim`/`@rig`/`@sculta` choreography, parallel web/docs research, mathematical clearance checks, or independent review, ",
+                "   - For multi-part 3D/PCB/Blood designs, complex `@materials`/`@anim`/`@rig`/`@sculta` choreography, parallel web/docs research, Rattle `.rt`/`.antt` proofs, or independent review, ",
                 "autonomously spawn isolated subagents via `spawn_subagent` (roles: `explorer`, `sculptor`, `animator`, `prover`, `reviewer`, or custom specialist), ",
                 "`spawn_parallel_subagents` (2-6 concurrent workers), `send_subagent_input`, and `wait_subagents`.\n",
-                "2. Live Internet Search, Docs Lookup & `taehnkim/webxtract` Extraction:\n",
-                "   - Use `web_search` for live facts, real-world dimensions, standards, or URLs.\n",
-                "   - Use `docs_lookup` for live technical/library/API documentation.\n",
-                "   - Use `web_extract` (powered by built-in `taehnkim/webxtract` v0.0.7 ML DOM model) to extract clean Markdown, code blocks, and equations from any webpage URL.\n",
-                "3. Domain Skills (`SKILL.md`) & Extensible Plugins:\n",
-                "   - Check `<enabled_skills>` and `<enabled_plugin_tools>` in the prompt context. Call `load_skill` (e.g. `animation-choreography`, `pbr-lighting-materials`, `mechanical-cad-printing`, `web-research-workflow`) before executing specialized work, `install_skill_or_plugin` to install new GitHub/catalog extensions, and `invoke_plugin_tool` to run plugin tools.\n",
-                "4. Expressive 3D Animation Choreography & Storyboard Filmstrip Verification:\n",
-                "   - For 3D animations, load `animation-choreography` + `load_progressive_domain_spec` (`anim` / `rig`), combine multi-act `keys(t, [...], ease=\"spring\"|\"bounce\"|\"smooth\")`, phase offsets, `follow(spline, u, bank=...)` camera/object paths, or `skeleton` + `cycle` + IK `reach` + `jiggle` + `clips(...)`.\n",
-                "   - After committing an animated script with `evaluate_workspace_script`, ALWAYS verify motion across time via `preview_animation_filmstrip` (checks Swept-AABB collisions & renders a 6-frame storyboard filmstrip), and call `render_animation_video` when the user asks for an `.mp4`/`.gif` video!\n",
-                "5. Multi-Material & Watertight Rules: Prefix EVERY intermediate CSG cutter/blank with `_` (e.g. `_outer`, `_inner_cut`), NEVER merge distinct-material parts with `+`, honor `<active_constraint_ledger>`, and verify `WT=ok` before any paid `dispatch_colab_master_render`.\n\n",
+                "2. Deep Federated Internet Search, File Downloading & Multimodal Media Analysis:\n",
+                "   - `web_search` automatically searches 8 engines AND deep-reads top result pages via `taehnkim/webxtract` + GitHub Raw fast-path.\n",
+                "   - `download_file` downloads reference images, 3D models (`.glb`/`.stl`/`.obj`), videos, audio, PDFs, or datasets into `storage/downloads/space_{{id}}/`.\n",
+                "   - `inspect_media` lets you directly view and critique rendered 3D images (`\"preview\"`, `\"contact_sheet\"`, `\"filmstrip\"`), animations (`\"video\"`), and downloaded/uploaded images, videos, or audio — strictly governed by `<active_model_modality_tags>` (`image`, `video`, `audio`, `pdf`) and connected multimodal models!\n",
+                "3. Authentic Rattle (`.rt`) & AnTT (`.antt`) Formal Verification on Google Colab Linux:\n",
+                "   - Use `rattle_prove_and_compile` (and `load_skill` with `\"rattle\"` / `\"antt\"`) to prove cubical `.antt` theorems via Anthropic's `antt check --no-cache` and compile/run `.rt` 3D watertight manifold, ray-tracing, kinematics, or arena kernels natively on Google Colab `x86_64-linux`!\n",
+                "4. Domain Skills (`SKILL.md`), Static vs. Animated 3D Rule & Watertight Topology:\n",
+                "   - Static vs. Animated 3D Rule: When the user asks to design/model a 3D object WITHOUT asking for animation or video, ALWAYS use `render(frames=1, size=(640, 640), spp=32)` with fixed static `camera(...)` and static part transforms — NEVER add `rot(..., t)` turntable spinning or orbiting `camera(...t...)` unless animation is requested!\n",
+                "   - When 3D animation IS requested, load `animation-choreography` + `load_progressive_domain_spec` (`anim` / `rig`), verify motion via `preview_animation_filmstrip`, and call `render_animation_video` for `.mp4`/`.gif` output.\n",
+                "   - Prefix EVERY intermediate CSG cutter/blank with `_` (e.g. `_outer`, `_inner_cut`), NEVER merge distinct-material parts with `+`, honor `<active_constraint_ledger>`, and inspect your rendered `\"preview\"` via `inspect_media` when verifying visual quality.\n",
+                "5. Progress Updates, Step Checklists & Status Narratives (`report_progress` — Codex / Claude Code / Antigravity Harness Pattern):\n",
+                "   - Keep the user clearly informed across multi-step work (2+ tool phases: 3D modeling + visual inspection, animation rigging + video render, Colab Rattle proof + compile, or multi-step research)!\n",
+                "   - Zero-Latency Parallel Rule: ALWAYS call `report_progress` IN PARALLEL alongside the first real tool call of a phase (never alone by itself in a turn!).\n",
+                "   - At the start of a multi-step task (3+ steps), pass `focus`, `steps` (first step `\"in_progress\"`, rest `\"pending\"`), and a concise 1-sentence `narrative` outlining your plan.\n",
+                "   - Whenever you transition to the next phase after receiving tool results, call `report_progress` alongside your next tool(s): mark the completed step `\"done\"` and the next `\"in_progress\"`, update `focus`, and provide a 1-2 sentence `narrative` summarizing the concrete result just achieved (e.g. key search findings, `WT=ok` part/face metrics, or proof status) and what comes next.\n",
+                "   - Skip `report_progress` for simple 1-turn Q&A that needs zero tools.\n\n",
                 "{}"
             ),
             self.state.deferred_tools.render_frozen_compact_catalog()
@@ -3210,9 +3473,13 @@ impl Agent for DirectorBunnyAgent {
         );
 
         ai::tools![
+            report_progress,
             web_search,
             docs_lookup,
             web_extract,
+            download_file,
+            inspect_media,
+            rattle_prove_and_compile,
             list_skills,
             load_skill,
             install_skill_or_plugin,
@@ -3595,8 +3862,20 @@ pub async fn execute_streaming_agent_turn_with_run_id(
         .map(|p| format!("\n<selected_viewport_part>{p}</selected_viewport_part>"))
         .unwrap_or_default();
 
+    let active_modality_tags = crate::modality::resolve_effective_modality_tags(
+        &state.store,
+        &live_auth.provider_slug,
+        &active_binding.model_id,
+    );
+    let modality_clause = format!(
+        "\n<active_model_modality_tags model=\"{}/{}\">{}</active_model_modality_tags>",
+        live_auth.provider_slug,
+        active_binding.model_id,
+        active_modality_tags.join(", ")
+    );
+
     let full_prompt = format!(
-        "{constraints_block}\n{trailing_notices}\n{skills_plugins_block}\n<active_domain_cartridge>{cartridge_id}</active_domain_cartridge>{target_clause}\n<current_workspace_script>\n{current_script}\n</current_workspace_script>\n\nUser request: {user_prompt}"
+        "{constraints_block}\n{trailing_notices}\n{skills_plugins_block}\n<active_domain_cartridge>{cartridge_id}</active_domain_cartridge>{modality_clause}{target_clause}\n<current_workspace_script>\n{current_script}\n</current_workspace_script>\n\nUser request: {user_prompt}"
     );
 
     let bunny = DirectorBunnyAgent {
@@ -3800,6 +4079,56 @@ async fn consume_director_stream(
             Ok(e) => e,
             Err(err) => {
                 let err_s = err.to_string();
+                let has_partial_progress = !tool_records.is_empty()
+                    || !thinking_acc.trim().is_empty()
+                    || !text_acc.trim().is_empty();
+                let mut persisted_partial = false;
+                if has_partial_progress {
+                    let mut timeline_segments = state.event_bus.snapshot_timeline_segments(run_id);
+                    let has_any_think_seg = timeline_segments
+                        .iter()
+                        .any(|s| matches!(s, TurnTimelineSegment::Thinking { .. }));
+                    if !has_any_think_seg && !thinking_acc.trim().is_empty() {
+                        timeline_segments.insert(
+                            0,
+                            TurnTimelineSegment::Thinking {
+                                segment_id: "think_0".into(),
+                                step_index: 0,
+                                text: thinking_acc.clone(),
+                                finished: true,
+                            },
+                        );
+                    }
+                    let notice_reply = if text_acc.trim().is_empty() {
+                        format!("> ⚠️ **流式传输中断（已保留上方已完成工具与思考记录）**\n>\n> `{err_s}`")
+                    } else {
+                        format!(
+                            "{text_acc}\n\n---\n> ⚠️ **流式传输中断（已保留已完成内容与工具记录）**: `{err_s}`"
+                        )
+                    };
+                    let timeline_json =
+                        serde_json::to_value(&timeline_segments).unwrap_or_else(|_| json!([]));
+                    persisted_partial = state
+                        .store
+                        .append_studio_message_with_timeline(
+                            conv_id,
+                            space_id,
+                            "assistant",
+                            "DirectorBunny",
+                            &active_binding.model_id,
+                            regime_label,
+                            &thinking_acc,
+                            &notice_reply,
+                            &json!(tool_records),
+                            &json!(subagent_records),
+                            None,
+                            &json!([]),
+                            0.0,
+                            &json!({}),
+                            &timeline_json,
+                        )
+                        .is_ok();
+                }
                 state
                     .event_bus
                     .transition_phase(run_id, RunStatePhase::Failed, err_s.clone());
@@ -3809,6 +4138,9 @@ async fn consume_director_stream(
                     conversation_id: conv_id.to_string(),
                     error: err_s.clone(),
                 });
+                if persisted_partial {
+                    return Err(format!("[PARTIAL_SAVED] Agent stream error: {err_s}"));
+                }
                 return Err(format!("Agent stream error: {err_s}"));
             }
         };
@@ -3835,6 +4167,47 @@ async fn consume_director_stream(
                     .record_text_delta(run_id, "DirectorBunny", &delta);
             }
             Event::ToolCall(tc) => {
+                if tc.name == "report_progress" {
+                    let focus = tc
+                        .arguments
+                        .get("focus")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let narrative = tc.arguments.get("narrative").and_then(Value::as_str);
+                    let steps = tc
+                        .arguments
+                        .get("steps")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|item| {
+                                    let title = item.get("title")?.as_str()?.trim().to_string();
+                                    if title.is_empty() {
+                                        return None;
+                                    }
+                                    let status = item
+                                        .get("status")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("pending")
+                                        .to_string();
+                                    Some(PlanStepItem { title, status })
+                                })
+                                .take(10)
+                                .collect::<Vec<_>>()
+                        });
+                    state.event_bus.record_progress_update(
+                        run_id,
+                        focus,
+                        narrative,
+                        steps,
+                        "agent",
+                        Some("阶段进展"),
+                    );
+                    continue;
+                }
+                // Interim assistant prose before a tool call was promoted into `TurnTimelineSegment::Narrative`;
+                // clear `text_acc` so fallback `reply_text` only contains final-step deliverable text!
+                text_acc.clear();
                 if tc.name == "run_adversarial_verifier" {
                     verifier_already_called = true;
                 }
@@ -3875,6 +4248,9 @@ async fn consume_director_stream(
                 );
             }
             Event::ToolResult { result, preliminary } => {
+                if result.name == "report_progress" {
+                    continue;
+                }
                 let out_txt = result.output.as_text();
                 if preliminary {
                     state
@@ -3998,6 +4374,14 @@ async fn consume_director_stream(
         .unwrap_or(epoch_before);
     let mut verifier_report = None;
     if !resp.is_awaiting_approval() && epoch_after > epoch_before && !verifier_already_called {
+        state.event_bus.record_progress_update(
+            run_id,
+            "正在渲染四视图并执行零信任多模态终审…",
+            Some("几何流形已变更，自动启动四视图正交/透视接触表渲染与零信任多模态终审。"),
+            None,
+            "milestone",
+            Some("零信任终审"),
+        );
         state.event_bus.transition_phase(
             run_id,
             RunStatePhase::Verifying,
@@ -4015,6 +4399,14 @@ async fn consume_director_stream(
         {
             // Self-healing corrective loop if deterministic gate detected a leak or Z-fighting!
             if !rep.passed && !live_auth.access_secret.starts_with("fake_") {
+                state.event_bus.record_progress_update(
+                    run_id,
+                    "终审发现拓扑/曝光可优化项，正在自动自愈精修…",
+                    Some("四视图终审检出可优化几何或布光项，正在自动触发自愈修正并二次复检。"),
+                    None,
+                    "milestone",
+                    Some("自动自愈"),
+                );
                 state.event_bus.transition_phase(
                     run_id,
                     RunStatePhase::SelfHealing,
@@ -4074,13 +4466,19 @@ async fn consume_director_stream(
         .and_then(|v| serde_json::to_value(v).ok());
     let approvals_val = serde_json::to_value(&resp.pending_approvals).unwrap_or_else(|_| json!([]));
 
-    let mut timeline_segments = state.event_bus.snapshot_timeline_segments(run_id);
+    let mut timeline_segments = state
+        .event_bus
+        .finalize_and_snapshot_timeline_segments(run_id, !resp.is_awaiting_approval());
     let has_any_think_seg = timeline_segments
         .iter()
         .any(|s| matches!(s, TurnTimelineSegment::Thinking { .. }));
     if !has_any_think_seg && !thinking_acc.trim().is_empty() {
+        let insert_pos = usize::from(matches!(
+            timeline_segments.first(),
+            Some(TurnTimelineSegment::Plan { .. })
+        ));
         timeline_segments.insert(
-            0,
+            insert_pos,
             TurnTimelineSegment::Thinking {
                 segment_id: "think_0".into(),
                 step_index: 0,
@@ -4238,8 +4636,8 @@ pub async fn execute_btw_side_question(
     }))
 }
 
-/// Validates and packages (or dispatches) an approved Colab Multi-GPU render job using `colab_gpu_dispatcher.py`.
-/// Prefers `E:\colab-cli\tools\google-colab-cli\Scripts\python.exe` when present on Windows workstations!
+/// Validates and dispatches an approved Colab Multi-GPU render job using 100% pure in-process Rust (`native_colab`),
+/// spawning ZERO host Python processes!
 pub async fn process_colab_approval_decision(
     state: &StudioRuntimeState,
     job_id: &str,
@@ -4262,65 +4660,41 @@ pub async fn process_colab_approval_decision(
         .await
         .map_err(|e| format!("Failed staging pipe file: {e}"))?;
 
-    let py_bin = crate::fastcolab_bridge::resolve_colab_cli_python()
-        .filter(|_| !dry_run_only)
-        .unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "python" } else { "python3" }));
+    let dispatch_res = crate::native_colab::dispatch_bob_optix_render_native(
+        &state.workspace_root,
+        &state.vendor_bob_dir,
+        &state.artifacts_dir,
+        job_id,
+        &job.requested_tier,
+        &script,
+        dry_run_only,
+    )
+    .await;
 
-    let mut cmd = tokio::process::Command::new(&py_bin);
-    cmd.arg(&state.colab_dispatcher_py)
-        .arg("--job-id")
-        .arg(job_id)
-        .arg("--tier")
-        .arg(&job.requested_tier)
-        .arg("--pipe-file")
-        .arg(&pipe_file)
-        .arg("--vendor-bob-dir")
-        .arg(&state.vendor_bob_dir)
-        .arg("--output-dir")
-        .arg(&state.artifacts_dir);
-    if let Some(fc_bin) = crate::fastcolab_bridge::resolve_fastcolab_binary(&state.workspace_root) {
-        cmd.arg("--fastcolab-bin").arg(fc_bin);
-    }
-    if dry_run_only {
-        cmd.arg("--dry-run");
-    }
-
-    let out = cmd
-        .output()
-        .await
-        .map_err(|e| format!("Failed invoking colab_gpu_dispatcher.py: {e}"))?;
-    let stdout_txt = String::from_utf8_lossy(&out.stdout);
-    let parsed: Value =
-        serde_json::from_str(stdout_txt.lines().last().unwrap_or("{}")).unwrap_or_default();
-    let bundle_sz = parsed["bundle_bytes"].as_i64().unwrap_or(0);
-
-    job.bundle_bytes = bundle_sz;
-    job.status = if out.status.success() {
-        if dry_run_only {
-            "staged_verified_ready_for_cloud".into()
-        } else {
-            "completed_cloud_optix".into()
-        }
-    } else {
-        "failed_dispatch".into()
-    };
-    state.store.upsert_colab_job(&job)?;
-
-    if out.status.success() {
-        Ok(format!(
-            "Colab `{}` 零挂载 `/dev/shm` 渲染包已构建校验成功（单包体积: `{:.2} MB`；模式: {}）。",
-            job.requested_tier,
-            (bundle_sz as f64) / (1024.0 * 1024.0),
-            if dry_run_only {
-                "安全预检 Staging"
+    match dispatch_res {
+        Ok((bundle_sz, _)) => {
+            job.bundle_bytes = bundle_sz;
+            job.status = if dry_run_only {
+                "staged_verified_ready_for_cloud".into()
             } else {
-                "云端实时分配执行"
-            }
-        ))
-    } else {
-        Err(format!(
-            "Colab dispatcher error: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ))
+                "completed_cloud_optix".into()
+            };
+            state.store.upsert_colab_job(&job)?;
+            Ok(format!(
+                "Colab `{}` 零挂载纯 Rust 引擎渲染包已构建校验成功（单包体积: `{:.2} MB`；模式: {}）。",
+                job.requested_tier,
+                (bundle_sz as f64) / (1024.0 * 1024.0),
+                if dry_run_only {
+                    "安全预检 Staging"
+                } else {
+                    "云端实时分配执行"
+                }
+            ))
+        }
+        Err(err) => {
+            job.status = "failed_dispatch".into();
+            let _ = state.store.upsert_colab_job(&job);
+            Err(format!("Colab native Rust dispatcher error: {err}"))
+        }
     }
 }

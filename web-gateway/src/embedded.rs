@@ -36,6 +36,8 @@ pub fn lookup_embedded_frontend(uri_path: &str) -> Option<(&'static str, &'stati
     // SPA client-side fallback for non-API / non-artifact extensionless paths
     if !target.starts_with("api/")
         && !target.starts_with("artifacts/")
+        && !target.starts_with("downloads/")
+        && !target.starts_with("uploads/")
         && !target.contains('.')
     {
         if let Some((_, mime, bytes)) = EMBEDDED_FRONTEND_FILES

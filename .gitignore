@@ -21,7 +21,7 @@
 /frontend/.vite/
 
 # Release Packaging Scratch & Root Portable Binary
-/omnirattle-studio.exe
+/omnirattle-studio*.exe
 /omnirattle-studio
 /release-dist/
 *.zip

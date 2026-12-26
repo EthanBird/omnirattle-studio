@@ -573,6 +573,58 @@ pub fn discover_local_cli_credentials() -> Vec<ImportedLocalCliSecret> {
                     }
                 }
             }
+
+            // 3b. Local jcode Antigravity OAuth JSON (`~/.jcode/antigravity_oauth.json`)
+            let jcode_agy_path = jcode_dir.join("antigravity_oauth.json");
+            if let Ok(raw) = std::fs::read_to_string(&jcode_agy_path)
+                && let Ok(v) = serde_json::from_str::<Value>(&raw)
+                && let Some(acc) = v
+                    .get("access_token")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+            {
+                let refresh = v
+                    .get("refresh_token")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToOwned::to_owned);
+                let email = v.get("email").and_then(Value::as_str).unwrap_or("");
+                let project_id = v.get("project_id").and_then(Value::as_str).unwrap_or("");
+                let acct = if !email.is_empty() && !project_id.is_empty() {
+                    Some(format!("{email}|{project_id}"))
+                } else if !email.is_empty() {
+                    Some(email.to_string())
+                } else if !project_id.is_empty() {
+                    Some(format!("|{project_id}"))
+                } else {
+                    None
+                };
+                let exp_unix = v.get("expires_at").and_then(Value::as_i64).map(|ms| {
+                    if ms > 100_000_000_000 {
+                        ms / 1000
+                    } else {
+                        ms
+                    }
+                });
+                found.push(ImportedLocalCliSecret {
+                    meta: DetectedLocalCliAuth {
+                        source_id: "jcode_antigravity_oauth".into(),
+                        source_label: "Local jcode (~/.jcode/antigravity_oauth.json)".into(),
+                        provider_slug: "antigravity-oauth".into(),
+                        display_name: "Google Antigravity (AGY) OAuth".into(),
+                        auth_kind: "antigravity_oauth".into(),
+                        base_url: "https://daily-cloudcode-pa.googleapis.com".into(),
+                        detected_model: "gemini-4-neon-high".into(),
+                        masked_preview: mask_secret(acc),
+                        has_refresh_token: refresh.is_some(),
+                        has_account_id: acct.is_some(),
+                    },
+                    access_secret: acc.trim().to_string(),
+                    refresh_token: refresh,
+                    account_id: acct,
+                    expires_at: exp_unix,
+                });
+            }
         }
 
         // 4. OpenCode CLI Local Credential Store (`~/.local/share/opencode/auth.json`)

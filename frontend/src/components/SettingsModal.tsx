@@ -26,6 +26,7 @@ import {
   ProviderSummary,
   ProviderTransportOptions,
   RoutingPolicyState,
+  inferClientModalityTags,
 } from "../types";
 import { apiGet, apiPost, getApiBaseUrl, setApiBaseUrl } from "../api/client";
 
@@ -65,6 +66,9 @@ function parseProviderOpts(
       incremental_mode: parsed.incremental_mode ?? fallbackIncremental,
       wire_protocol: parsed.wire_protocol || "auto",
       session_cache_affinity: parsed.session_cache_affinity ?? true,
+      modality_tags: parsed.modality_tags,
+      model_modality_overrides: parsed.model_modality_overrides,
+      model_quotas: parsed.model_quotas,
     };
   } catch {
     return {
@@ -99,10 +103,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [serverUrlDraft, setServerUrlDraft] = useState(getApiBaseUrl());
   const [serverPingMsg, setServerPingMsg] = useState("");
 
-  // Codex PKCE OAuth state
-  const [oauthFlow, setOauthFlow] = useState<{ authorize_url: string; state: string } | null>(
-    null
-  );
+  // Protocol-level OAuth 2.0 PKCE / DPoP flow state (`antigravity-oauth` | `google-ai-plan` | `chatgpt-oauth`)
+  const [oauthFlow, setOauthFlow] = useState<{
+    provider_slug: string;
+    authorize_url: string;
+    redirect_uri?: string;
+    callback_port?: number;
+    auto_loopback?: boolean;
+    notice?: string;
+    state: string;
+  } | null>(null);
+  const [startingOauthSlug, setStartingOauthSlug] = useState<string | null>(null);
+  const [oauthClientCfgSlug, setOauthClientCfgSlug] = useState<string | null>(null);
+  const [oauthClientIdDraft, setOauthClientIdDraft] = useState("");
+  const [oauthClientSecretDraft, setOauthClientSecretDraft] = useState("");
   const [pastedCallback, setPastedCallback] = useState("");
   const [pingMap, setPingMap] = useState<Record<string, string>>({});
   const [fetchingProviderSlug, setFetchingProviderSlug] = useState<string | null>(null);
@@ -151,6 +165,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   useEffect(() => {
     setFcStatus(fastcolabStatus);
   }, [fastcolabStatus]);
+
+  useEffect(() => {
+    if (
+      oauthFlow &&
+      oauthFlow.auto_loopback &&
+      providers.some((p) => p.provider_slug === oauthFlow.provider_slug && p.is_connected)
+    ) {
+      setOauthFlow(null);
+      setPastedCallback("");
+    }
+  }, [providers, oauthFlow]);
 
   useEffect(() => {
     if (tab === "compute") {
@@ -455,11 +480,35 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                   display: "flex",
                                   alignItems: "center",
                                   gap: 8,
+                                  flexWrap: "wrap",
                                   fontSize: "var(--fs-sm)",
                                   fontWeight: 500,
                                 }}
                               >
                                 <span>{p.display_name}</span>
+                                {p.provider_slug === "antigravity-oauth" && (
+                                  <span className="domain-tag">Cloud Code v1internal</span>
+                                )}
+                                {p.provider_slug === "google-ai-plan" && (
+                                  <span className="badge-emerald">DPoP · OpenCode 独立额度</span>
+                                )}
+                                {p.account_id && p.account_id.includes("@") && (
+                                  <span className="domain-tag mono">
+                                    {p.account_id.split("|")[0]}
+                                  </span>
+                                )}
+                                {opts.model_quotas?.[p.default_model]?.remaining_pct != null && (
+                                  <span
+                                    className="badge-emerald tabular"
+                                    title={
+                                      opts.model_quotas[p.default_model]?.reset_time
+                                        ? `重置时间: ${opts.model_quotas[p.default_model].reset_time}`
+                                        : "Antigravity 模型剩余配额百分比"
+                                    }
+                                  >
+                                    配额 {opts.model_quotas[p.default_model].remaining_pct}%
+                                  </span>
+                                )}
                                 {cat?.supports_incremental && opts.incremental_mode && (
                                   <span className="badge-emerald">
                                     <Zap size={10.5} />
@@ -516,11 +565,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                   onRefresh();
                                 }}
                               >
-                                {availableModels.map((mId) => (
-                                  <option key={mId} value={mId}>
-                                    {mId}
-                                  </option>
-                                ))}
+                                {availableModels.map((mId) => {
+                                  const qPct = opts.model_quotas?.[mId]?.remaining_pct;
+                                  return (
+                                    <option key={mId} value={mId}>
+                                      {qPct != null ? `${mId} (${qPct}%)` : mId}
+                                    </option>
+                                  );
+                                })}
                               </select>
 
                               {/* Fetch Live `/models` Catalog Button */}
@@ -645,6 +697,83 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               </button>
                             </div>
                           </div>
+
+                          {/* Model Modality Capability Tags (`image` / `video` / `audio`) */}
+                          {(() => {
+                            const curTags = inferClientModalityTags(
+                              p.provider_slug,
+                              p.default_model,
+                              null,
+                              p.extra_options_json
+                            );
+                            const toggleModTag = async (tag: string) => {
+                              const nextSet = new Set(curTags.length ? curTags : ["text"]);
+                              nextSet.add("text");
+                              if (nextSet.has(tag)) nextSet.delete(tag);
+                              else nextSet.add(tag);
+                              const nextTags = Array.from(nextSet);
+                              const nextOverrides = {
+                                ...(opts.model_modality_overrides || {}),
+                                [p.default_model]: nextTags,
+                              };
+                              await apiPost("/api/models/options", {
+                                provider_slug: p.provider_slug,
+                                extra_options: {
+                                  ...opts,
+                                  model_modality_overrides: nextOverrides,
+                                },
+                              });
+                              onNotify(
+                                "info",
+                                `已更新 ${p.default_model} 模态标签: ${nextTags.join(", ")}`
+                              );
+                              onRefresh();
+                            };
+                            return (
+                              <div
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  gap: 8,
+                                  flexWrap: "wrap",
+                                  marginTop: 9,
+                                  paddingTop: 8,
+                                  borderTop: "1px dashed var(--border-subtle)",
+                                  fontSize: "var(--fs-2xs)",
+                                  color: "var(--text-muted)",
+                                }}
+                              >
+                                <span>
+                                  当前模型 <code className="mono">{p.default_model}</code> 模态标签（决定{" "}
+                                  <code className="mono">inspect_media</code> 图/视/音能力路由）：
+                                </span>
+                                {[
+                                  { id: "image", label: "🖼️ 图像分析" },
+                                  { id: "video", label: "🎬 视频分析" },
+                                  { id: "audio", label: "🔊 音频分析" },
+                                ].map((mt) => {
+                                  const enabled = curTags.includes(mt.id);
+                                  return (
+                                    <button
+                                      key={mt.id}
+                                      className={`ghost-pill ${enabled ? "active" : ""}`}
+                                      style={{
+                                        height: 22,
+                                        padding: "0 8px",
+                                        fontSize: "var(--fs-2xs)",
+                                        opacity: enabled ? 1 : 0.62,
+                                      }}
+                                      title="点击切换该模型的多模态能力标签"
+                                      onClick={() => void toggleModTag(mt.id)}
+                                    >
+                                      <span>{mt.label}</span>
+                                      {enabled && <Check size={10.5} />}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            );
+                          })()}
                         </div>
                       );
                     })}
@@ -652,63 +781,289 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
               )}
 
-              {/* ChatGPT / Codex OAuth 2.0 PKCE */}
-              <div className="settings-card">
-                <div
-                  style={{
-                    display: "flex",
-                    justifyContent: "space-between",
-                    alignItems: "center",
-                    gap: 12,
-                  }}
-                >
-                  <div>
-                    <div style={{ fontWeight: 500, fontSize: "var(--fs-sm)" }}>
-                      ChatGPT / Codex OAuth 2.0 PKCE 订阅登录
-                    </div>
-                    <div style={{ fontSize: "var(--fs-xs)", color: "var(--text-muted)" }}>
-                      支持浏览器 PKCE 授权与无头 Linux 远程回调 URL 粘贴绑定 (`gpt-6.3-astra`)
-                    </div>
+              {/* Protocol-Level OAuth 2.0 Subscription Channels (AGY, Google AI Plan / OpenCode Independent Quota, ChatGPT Codex) */}
+              <div className="settings-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", flexWrap: "wrap", gap: 8 }}>
+                  <div style={{ fontWeight: 500, fontSize: "var(--fs-sm)" }}>
+                    协议级 OAuth 2.0 订阅直连（支持浏览器自动回调与无头服务器回调粘贴）
                   </div>
-                  <button
-                    className="ghost-pill"
-                    onClick={async () => {
-                      const d = await apiPost("/api/models/oauth/start");
-                      setOauthFlow(d);
-                      window.open(d.authorize_url, "_blank", "noopener,noreferrer");
-                    }}
-                  >
-                    <ExternalLink size={12.5} />
-                    <span>拉起 ChatGPT 授权</span>
-                  </button>
+                  <span style={{ fontSize: "var(--fs-2xs)", color: "var(--text-muted)" }}>
+                    纯 Rust 原生协议握手 · 零 CLI 子进程依赖 · AES-256-GCM 令牌加密
+                  </span>
                 </div>
-                {oauthFlow && (
-                  <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
-                    <input
-                      className="form-input mono"
-                      placeholder="粘贴回调 http://localhost:1455/auth/callback?code=..."
-                      value={pastedCallback}
-                      onChange={(e) => setPastedCallback(e.target.value)}
-                    />
-                    <button
-                      className="primary-btn"
-                      onClick={async () => {
-                        const r = await apiPost("/api/models/oauth/complete", {
-                          callback_url_or_code: pastedCallback,
-                        });
-                        if (!r.ok) onNotify("error", r.error || "OAuth 绑定失败");
-                        else {
-                          setOauthFlow(null);
-                          setPastedCallback("");
-                          onNotify("success", "ChatGPT Codex OAuth 绑定成功");
-                          onRefresh();
-                        }
+
+                {[
+                  {
+                    slug: "antigravity-oauth",
+                    title: "Google Antigravity (AGY) Gemini OAuth",
+                    badge: "Cloud Code v1internal SSE",
+                    desc: "协议级直连 Google Antigravity 后端 (Gemini 4 Neon / Carbon / Hydrogen / 3.1 Pro)，支持实时拉取各模型剩余配额百分比与原生思维链。",
+                    btnLabel: "授权登录 AGY",
+                    placeholder: "远程部署时可粘贴 http://127.0.0.1:51121/oauth-callback?code=...",
+                  },
+                  {
+                    slug: "google-ai-plan",
+                    title: "Google AI Plan · OpenCode 独立额度 OAuth",
+                    badge: "RFC 9449 DPoP · Interactions 独立配额",
+                    desc: "协议级复刻 OpenCode 官方 Google AI Ultra 独立额度通道 (/v1beta/interactions:createPerUserQuota)，使用第三方编码工具专属月度额度（不扣减 AGY 额度）。",
+                    btnLabel: "授权登录独立额度",
+                    placeholder: "远程部署时可粘贴 http://127.0.0.1:<port>/oauth2callback?code=...",
+                  },
+                  {
+                    slug: "chatgpt-oauth",
+                    title: "ChatGPT / Codex OAuth 2.0 PKCE",
+                    badge: "Codex Responses SSE",
+                    desc: "支持浏览器 PKCE 授权与无头 Linux 远程回调 URL 粘贴绑定 (gpt-6.3-astra / gpt-6.2-sol)。",
+                    btnLabel: "拉起 ChatGPT 授权",
+                    placeholder: "粘贴回调 http://localhost:1455/auth/callback?code=...",
+                  },
+                ].map((ch) => {
+                  const connectedEntry = providers.find(
+                    (p) => p.provider_slug === ch.slug && p.is_connected
+                  );
+                  const isActiveFlow = oauthFlow?.provider_slug === ch.slug;
+                  const isStarting = startingOauthSlug === ch.slug;
+                  const connectedEmail =
+                    connectedEntry?.account_id && connectedEntry.account_id.includes("@")
+                      ? connectedEntry.account_id.split("|")[0]
+                      : null;
+
+                  return (
+                    <div
+                      key={ch.slug}
+                      style={{
+                        padding: "11px 13px",
+                        borderRadius: 10,
+                        border: isActiveFlow
+                          ? "1px solid var(--accent-emerald-border)"
+                          : "1px solid var(--border-subtle)",
+                        background: "var(--bg-app)",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 9,
                       }}
                     >
-                      完成绑定
-                    </button>
-                  </div>
-                )}
+                      <div
+                        style={{
+                          display: "flex",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                          gap: 12,
+                          flexWrap: "wrap",
+                        }}
+                      >
+                        <div style={{ flex: 1, minWidth: 240 }}>
+                          <div
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              gap: 8,
+                              flexWrap: "wrap",
+                              fontWeight: 500,
+                              fontSize: "var(--fs-sm)",
+                            }}
+                          >
+                            <span>{ch.title}</span>
+                            <span className="domain-tag">{ch.badge}</span>
+                            {connectedEntry && (
+                              <span className="badge-emerald">
+                                <Check size={10.5} />
+                                {connectedEmail ? `已连接 ${connectedEmail}` : "已授权"}
+                              </span>
+                            )}
+                          </div>
+                          <div
+                            style={{
+                              fontSize: "var(--fs-xs)",
+                              color: "var(--text-muted)",
+                              marginTop: 3,
+                              lineHeight: 1.5,
+                            }}
+                          >
+                            {ch.desc}
+                          </div>
+                        </div>
+
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                          {ch.slug !== "chatgpt-oauth" && (
+                            <button
+                              type="button"
+                              className={`ghost-pill ${oauthClientCfgSlug === ch.slug ? "active" : ""}`}
+                              style={{ height: 31 }}
+                              title="配置自定义 Google Desktop OAuth Client ID / Secret"
+                              onClick={() =>
+                                setOauthClientCfgSlug((cur) => (cur === ch.slug ? null : ch.slug))
+                              }
+                            >
+                              <span>Client 配置</span>
+                            </button>
+                          )}
+                          <button
+                            className={connectedEntry ? "ghost-pill" : "primary-btn"}
+                            style={{ height: 31 }}
+                            disabled={isStarting}
+                            onClick={async () => {
+                              setStartingOauthSlug(ch.slug);
+                              try {
+                                const payload: Record<string, string> = { provider_slug: ch.slug };
+                                if (
+                                  oauthClientCfgSlug === ch.slug &&
+                                  oauthClientIdDraft.trim() &&
+                                  oauthClientSecretDraft.trim()
+                                ) {
+                                  payload.client_id = oauthClientIdDraft.trim();
+                                  payload.client_secret = oauthClientSecretDraft.trim();
+                                }
+                                const d = await apiPost("/api/models/oauth/start", payload);
+                                if (d?.ok === false) {
+                                  if (d.missing_oauth_client) {
+                                    setOauthClientCfgSlug(ch.slug);
+                                  }
+                                  onNotify("error", d.error || "启动 OAuth 授权失败");
+                                  return;
+                                }
+                                setOauthClientCfgSlug(null);
+                                setOauthFlow({
+                                  provider_slug: ch.slug,
+                                  authorize_url: d.authorize_url,
+                                  redirect_uri: d.redirect_uri,
+                                  callback_port: d.callback_port,
+                                  auto_loopback: d.auto_loopback,
+                                  notice: d.notice,
+                                  state: d.state,
+                                });
+                                setPastedCallback("");
+                                window.open(d.authorize_url, "_blank", "noopener,noreferrer");
+                              } finally {
+                                setStartingOauthSlug(null);
+                              }
+                            }}
+                          >
+                            {isStarting ? (
+                              <Loader2 size={12.5} className="pulse-dot" />
+                            ) : (
+                              <LogIn size={12.5} />
+                            )}
+                            <span>{connectedEntry ? "重新授权" : ch.btnLabel}</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      {oauthClientCfgSlug === ch.slug && (
+                        <div
+                          style={{
+                            display: "grid",
+                            gridTemplateColumns: "1fr 1fr",
+                            gap: 8,
+                            paddingTop: 8,
+                            borderTop: "1px dashed var(--border-subtle)",
+                          }}
+                        >
+                          <input
+                            className="form-input mono"
+                            placeholder="Google Desktop OAuth Client ID"
+                            value={oauthClientIdDraft}
+                            onChange={(e) => setOauthClientIdDraft(e.target.value)}
+                          />
+                          <input
+                            className="form-input mono"
+                            type="password"
+                            placeholder="Google Desktop OAuth Client Secret"
+                            value={oauthClientSecretDraft}
+                            onChange={(e) => setOauthClientSecretDraft(e.target.value)}
+                          />
+                        </div>
+                      )}
+
+                      {isActiveFlow && oauthFlow && (
+                        <div
+                          style={{
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 8,
+                            paddingTop: 8,
+                            borderTop: "1px dashed var(--border-subtle)",
+                          }}
+                        >
+                          <div
+                            style={{
+                              display: "flex",
+                              justifyContent: "space-between",
+                              alignItems: "center",
+                              gap: 8,
+                              flexWrap: "wrap",
+                              fontSize: "var(--fs-2xs)",
+                              color: "var(--text-secondary)",
+                            }}
+                          >
+                            <span>
+                              {oauthFlow.auto_loopback
+                                ? `已在本地 127.0.0.1:${oauthFlow.callback_port} 启动自动回调监听，浏览器点击同意后将自动入库；若部署在远程 Linux 主机，可粘贴跳转后的回调 URL：`
+                                : "请在打开的浏览器完成授权，并将跳转后的回调 URL 粘贴至下方："}
+                            </span>
+                            <div style={{ display: "flex", gap: 6 }}>
+                              <button
+                                type="button"
+                                className="ghost-pill"
+                                style={{ height: 23, fontSize: "var(--fs-2xs)" }}
+                                onClick={() => {
+                                  navigator.clipboard?.writeText(oauthFlow.authorize_url);
+                                  onNotify("info", "已复制 OAuth 授权链接到剪贴板");
+                                }}
+                              >
+                                复制授权链接
+                              </button>
+                              <button
+                                type="button"
+                                className="ghost-pill"
+                                style={{ height: 23, fontSize: "var(--fs-2xs)" }}
+                                onClick={() => {
+                                  setOauthFlow(null);
+                                  setPastedCallback("");
+                                }}
+                              >
+                                收起
+                              </button>
+                            </div>
+                          </div>
+                          <div style={{ display: "flex", gap: 8 }}>
+                            <input
+                              className="form-input mono"
+                              placeholder={ch.placeholder}
+                              value={pastedCallback}
+                              onChange={(e) => setPastedCallback(e.target.value)}
+                            />
+                            <button
+                              className="primary-btn"
+                              disabled={!pastedCallback.trim()}
+                              onClick={async () => {
+                                const r = await apiPost("/api/models/oauth/complete", {
+                                  provider_slug: ch.slug,
+                                  callback_url_or_code: pastedCallback,
+                                });
+                                if (!r.ok) {
+                                  onNotify("error", r.error || "OAuth 绑定失败");
+                                } else {
+                                  setOauthFlow(null);
+                                  setPastedCallback("");
+                                  onNotify(
+                                    "success",
+                                    `${ch.title} 授权绑定成功${
+                                      r.account_label ? ` (${r.account_label})` : ""
+                                    }`
+                                  );
+                                  onRefresh();
+                                }
+                              }}
+                            >
+                              完成绑定
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
 
               {/* Add Any jcode-Compatible Provider + Live Model List Fetcher */}
@@ -772,7 +1127,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     onChange={(e) => selectCatalogProvider(e.target.value)}
                   >
                     {providerCatalog
-                      .filter((c) => c.slug !== "chatgpt-oauth")
+                      .filter(
+                        (c) =>
+                          c.slug !== "chatgpt-oauth" &&
+                          c.slug !== "antigravity-oauth" &&
+                          c.slug !== "google-ai-plan"
+                      )
                       .map((c) => (
                         <option key={c.slug} value={c.slug}>
                           {c.display_name}

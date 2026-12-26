@@ -77,14 +77,7 @@ fn main() {
         .join("fastcolab")
         .join("target")
         .join("release");
-    let dispatcher_py = repo_root
-        .join("cartridges")
-        .join("cartridge-3d-studio")
-        .join("colab-optix-worker")
-        .join("colab_gpu_dispatcher.py");
-
     println!("cargo:rerun-if-changed={}", frontend_dist.display());
-    println!("cargo:rerun-if-changed={}", dispatcher_py.display());
     println!("cargo:rerun-if-changed={}", vendor_webxtract.display());
     println!("cargo:rerun-if-changed={}", builtin_skills.display());
 
@@ -134,8 +127,14 @@ fn main() {
         }
     }
 
-    if let Ok(c) = fs::canonicalize(&dispatcher_py) {
-        runtime_entries.push(("colab_gpu_dispatcher.py".into(), false, c));
+    let antt_overlay_tar = repo_root
+        .join("cartridges")
+        .join("cartridge-3d-studio")
+        .join("colab-optix-worker")
+        .join("antt_stdlib_overlay.tar.gz");
+    if let Ok(c) = fs::canonicalize(&antt_overlay_tar) {
+        println!("cargo:rerun-if-changed={}", antt_overlay_tar.display());
+        runtime_entries.push(("antt_stdlib_overlay.tar.gz".into(), false, c));
     }
 
     // Embed `taehnkim/webxtract` v0.0.7 zero-dependency ML DOM extractor (`~245 KB`) for single-binary mode!

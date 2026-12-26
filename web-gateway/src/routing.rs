@@ -144,6 +144,9 @@ pub fn is_certified_aesthetic_frontier_model(model_id: &str) -> bool {
         || lower.contains("claude-opus-5-6")
         || lower.contains("claude-opus-5-5")
         || lower.contains("opus-5")
+        || lower.contains("gemini-4-neon")
+        || lower.contains("gemini-4-carbon")
+        || lower.contains("gemini-helium")
 }
 
 impl DynamicRoutingPolicy {

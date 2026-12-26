@@ -21,7 +21,7 @@ use laravel::ai::{
     ResponseFormat, Role, StepEvent, StepRequest, StepResponse, StepStream, TextProvider, ToolCall,
     ToolChoice, ToolDefinition, Usage,
 };
-use laravel::config::ai::{Anthropic, Gemini, OpenAi, OpenAiCompatible};
+use laravel::config::ai::{Anthropic, Gemini, OpenAi};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -682,17 +682,17 @@ impl TextProvider for CodexOAuthTextProvider {
         let stream = futures_util::stream::unfold(
             (
                 byte_stream,
-                String::new(),
+                Vec::<u8>::new(),
                 acc,
                 Vec::<laravel::Result<StepEvent>>::new(),
                 false,
             ),
-            |(mut bytes_in, mut line_buf, mut state, mut out_queue, done)| async move {
+            |(mut bytes_in, mut raw_buf, mut state, mut out_queue, done)| async move {
                 loop {
                     if !out_queue.is_empty() {
                         return Some((
                             out_queue.remove(0),
-                            (bytes_in, line_buf, state, out_queue, done),
+                            (bytes_in, raw_buf, state, out_queue, done),
                         ));
                     }
                     if done {
@@ -700,14 +700,29 @@ impl TextProvider for CodexOAuthTextProvider {
                     }
                     match bytes_in.next().await {
                         Some(Ok(chunk)) => {
-                            line_buf.push_str(&String::from_utf8_lossy(&chunk));
-                            while let Some(nl) = line_buf.find('\n') {
-                                let raw_line = line_buf[..nl].trim_end_matches('\r').to_string();
-                                line_buf.drain(..=nl);
+                            raw_buf.extend_from_slice(&chunk);
+                            while let Some(nl) = raw_buf.iter().position(|&b| b == b'\n') {
+                                let raw_line = String::from_utf8_lossy(&raw_buf[..nl])
+                                    .trim_end_matches('\r')
+                                    .to_string();
+                                raw_buf.drain(..=nl);
                                 if let Some(data) = raw_line.strip_prefix("data:") {
                                     let data = data.trim();
-                                    if data.is_empty() || data == "[DONE]" {
+                                    if data.is_empty() {
                                         continue;
+                                    }
+                                    if data == "[DONE]" {
+                                        if !state.finished {
+                                            state.emit_finish(&mut out_queue);
+                                        }
+                                        return if !out_queue.is_empty() {
+                                            Some((
+                                                out_queue.remove(0),
+                                                (bytes_in, raw_buf, state, out_queue, true),
+                                            ))
+                                        } else {
+                                            None
+                                        };
                                     }
                                     if let Ok(json_ev) = serde_json::from_str::<Value>(data) {
                                         state.process_json(&json_ev, &mut out_queue);
@@ -716,18 +731,62 @@ impl TextProvider for CodexOAuthTextProvider {
                             }
                         }
                         Some(Err(e)) => {
+                            if !raw_buf.is_empty() {
+                                let tail = String::from_utf8_lossy(&raw_buf).into_owned();
+                                raw_buf.clear();
+                                for line in tail.lines() {
+                                    if let Some(d) = line.trim_end_matches('\r').strip_prefix("data:") {
+                                        let d = d.trim();
+                                        if d == "[DONE]" && !state.finished {
+                                            state.emit_finish(&mut out_queue);
+                                        } else if let Ok(json_ev) = serde_json::from_str::<Value>(d) {
+                                            state.process_json(&json_ev, &mut out_queue);
+                                        }
+                                    }
+                                }
+                            }
+                            if state.finished || !state.tool_calls.is_empty() || !state.text.trim().is_empty() {
+                                if !state.finished {
+                                    state.emit_finish(&mut out_queue);
+                                }
+                                return if !out_queue.is_empty() {
+                                    Some((
+                                        out_queue.remove(0),
+                                        (bytes_in, raw_buf, state, out_queue, true),
+                                    ))
+                                } else {
+                                    None
+                                };
+                            }
                             return Some((
-                                Err(laravel::Error::msg(format!("Codex SSE read error: {e}"))),
-                                (bytes_in, line_buf, state, out_queue, true),
+                                Err(laravel::Error::msg(format!(
+                                    "Codex SSE read error: {}",
+                                    crate::jcode_providers::format_transport_error_chain(&e)
+                                ))),
+                                (bytes_in, raw_buf, state, out_queue, true),
                             ));
                         }
                         None => {
+                            if !raw_buf.is_empty() {
+                                let tail = String::from_utf8_lossy(&raw_buf).into_owned();
+                                raw_buf.clear();
+                                for line in tail.lines() {
+                                    if let Some(d) = line.trim_end_matches('\r').strip_prefix("data:") {
+                                        let d = d.trim();
+                                        if !d.is_empty() && d != "[DONE]"
+                                            && let Ok(json_ev) = serde_json::from_str::<Value>(d)
+                                        {
+                                            state.process_json(&json_ev, &mut out_queue);
+                                        }
+                                    }
+                                }
+                            }
                             if !state.finished {
                                 state.emit_finish(&mut out_queue);
                                 if !out_queue.is_empty() {
                                     return Some((
                                         out_queue.remove(0),
-                                        (bytes_in, line_buf, state, out_queue, true),
+                                        (bytes_in, raw_buf, state, out_queue, true),
                                     ));
                                 }
                             }
@@ -772,6 +831,31 @@ pub fn build_provider_target_with_bus(
         });
     }
 
+    if auth.auth_kind == "antigravity_oauth"
+        || auth.auth_kind == "gemini_cli_oauth"
+        || auth.provider_slug.eq_ignore_ascii_case("antigravity-oauth")
+    {
+        return ai::custom_provider(
+            crate::google_oauth_protocols::GoogleCodeAssistTextProvider {
+                store,
+                auth: auth.clone(),
+                event_bus,
+            },
+        );
+    }
+
+    if auth.auth_kind == "google_ai_plan_oauth"
+        || auth.provider_slug.eq_ignore_ascii_case("google-ai-plan")
+    {
+        return ai::custom_provider(
+            crate::google_oauth_protocols::GoogleAiPlanInteractionsProvider {
+                store,
+                auth: auth.clone(),
+                event_bus,
+            },
+        );
+    }
+
     let opts = crate::jcode_providers::ProviderTransportOptions::from_json_or_slug(
         &auth.extra_options_json,
         &auth.provider_slug,
@@ -807,19 +891,10 @@ pub fn build_provider_target_with_bus(
             options: opts,
             event_bus,
         }),
-        _ => {
-            if opts.incremental_mode || auth.base_url.contains("opencode.ai") || auth.base_url.contains("minimax") {
-                ai::custom_provider(crate::jcode_providers::JcodeCompatibleTextProvider {
-                    auth: auth.clone(),
-                    options: opts,
-                    event_bus,
-                })
-            } else {
-                OpenAiCompatible::new(&auth.base_url)
-                    .api_key(&auth.access_secret)
-                    .default_model(model_id)
-                    .into()
-            }
-        }
+        _ => ai::custom_provider(crate::jcode_providers::JcodeCompatibleTextProvider {
+            auth: auth.clone(),
+            options: opts,
+            event_bus,
+        }),
     }
 }

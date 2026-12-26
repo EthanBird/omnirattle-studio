@@ -26,9 +26,11 @@ aes-gcm = "0.10"
 async-trait = "0.1"
 base64 = "0.22"
 blake3 = "1.5"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 futures-util = "0.3"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream", "multipart"] }
+ring = "0.17"
 rusqlite = "0.43"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -36,5 +38,7 @@ sha2 = "0.10"
 thiserror = "2.0"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
+tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
+url = "2"
 urlencoding = "2.1"
 uuid = { version = "1.11", features = ["v4", "serde"] }

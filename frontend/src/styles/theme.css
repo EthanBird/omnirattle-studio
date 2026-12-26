@@ -929,3 +929,123 @@ pre,
   border: 1px solid rgba(96, 165, 250, 0.25);
   white-space: nowrap;
 }
+
+/* Harness Step Plan Checklist Card (Codex / Claude Code / Antigravity Style) */
+.harness-plan-card {
+  margin: 4px 0 8px;
+  border-radius: 12px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated-subtle);
+  overflow: hidden;
+  transition: border-color 0.14s ease;
+}
+
+.harness-plan-card:hover {
+  border-color: var(--border-strong);
+}
+
+.harness-plan-header {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  background: transparent;
+  border: none;
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: var(--fs-xs);
+  cursor: pointer;
+  text-align: left;
+}
+
+.harness-plan-bar-track {
+  height: 2.5px;
+  width: 100%;
+  background: var(--border-subtle);
+  overflow: hidden;
+}
+
+.harness-plan-bar-fill {
+  height: 100%;
+  background: var(--accent-emerald);
+  transition: width 0.28s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.harness-plan-list {
+  padding: 7px 12px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 5.5px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.harness-plan-step {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--fs-xs);
+  line-height: 1.45;
+}
+
+/* Chronological Status Narratives / Step Summaries */
+.status-narrative-row {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 5px 0 6px;
+  padding: 5px 10px 5px 8px;
+  border-radius: 9px;
+  background: var(--bg-hover);
+  color: var(--text-primary);
+  font-size: var(--fs-sm);
+  line-height: 1.58;
+}
+
+.status-narrative-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 19px;
+  padding: 0 6.5px;
+  border-radius: 5px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  background: var(--accent-blue-bg);
+  color: var(--accent-blue);
+  border: 1px solid rgba(96, 165, 250, 0.22);
+  flex-shrink: 0;
+  margin-top: 1.5px;
+}
+
+/* Collapsed Tool Row Result Micro-Digest Pill */
+.tool-digest-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 500;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.live-focus-banner {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: var(--bg-elevated-subtle);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  font-size: var(--fs-xs);
+  width: fit-content;
+  max-width: 100%;
+}

@@ -109,12 +109,19 @@ export interface ConversationRecord {
   updated_at: string;
 }
 
+export interface PlanStepItem {
+  title: string;
+  status: "pending" | "in_progress" | "done" | "skipped" | "failed" | string;
+}
+
 export interface ToolCallTrace {
   id: string;
   name: string;
   arguments: any;
   status: string;
   progress?: string;
+  digest?: string;
+  elapsed_ms?: number;
   output_preview?: string;
 }
 
@@ -140,11 +147,23 @@ export interface VerifierGateReport {
 
 export type TurnTimelineSegment =
   | {
+      kind: "plan";
+      steps: PlanStepItem[];
+    }
+  | {
       kind: "thinking";
       segment_id: string;
       step_index: number;
       text: string;
       finished: boolean;
+    }
+  | {
+      kind: "narrative";
+      segment_id: string;
+      step_index: number;
+      text: string;
+      source?: string;
+      phase_badge?: string | null;
     }
   | {
       kind: "tool";
@@ -153,6 +172,8 @@ export type TurnTimelineSegment =
       arguments: any;
       status: string;
       progress?: string;
+      digest?: string;
+      elapsed_ms?: number;
       output_preview?: string;
     };
 
@@ -176,6 +197,8 @@ export interface LiveRunSnapshot {
   phase: RunStatePhase;
   phase_label: string;
   phase_detail: string;
+  focus_text?: string;
+  plan_steps?: PlanStepItem[];
   step_index: number;
   model_used: string;
   regime_used: string;
@@ -290,10 +313,106 @@ export interface MiniAppRecord {
   reuse_count: number;
 }
 
+export interface AntigravityModelQuotaInfo {
+  display_name?: string;
+  remaining_pct?: number;
+  reset_time?: string;
+  available: boolean;
+}
+
 export interface ProviderTransportOptions {
   incremental_mode?: boolean;
-  wire_protocol?: "auto" | "responses" | "chat_completions";
+  wire_protocol?:
+    | "auto"
+    | "responses"
+    | "chat_completions"
+    | "google_code_assist"
+    | "google_interactions_per_user_quota";
   session_cache_affinity?: boolean;
+  modality_tags?: string[];
+  model_modality_overrides?: Record<string, string[]>;
+  model_quotas?: Record<string, AntigravityModelQuotaInfo>;
+}
+
+export interface UploadedMediaAttachment {
+  filename: string;
+  public_url: string;
+  media_kind: string;
+  mime_type: string;
+  size_bytes: number;
+}
+
+export function inferClientModalityTags(
+  providerSlug: string,
+  modelId: string,
+  catalogMap?: Record<string, string[]> | null,
+  extraOptionsJson?: string
+): string[] {
+  if (extraOptionsJson && extraOptionsJson !== "{}") {
+    try {
+      const opts: ProviderTransportOptions = JSON.parse(extraOptionsJson);
+      if (opts.model_modality_overrides) {
+        const hitKey = Object.keys(opts.model_modality_overrides).find(
+          (k) => k.toLowerCase() === modelId.toLowerCase()
+        );
+        if (hitKey && opts.model_modality_overrides[hitKey]?.length) {
+          return opts.model_modality_overrides[hitKey];
+        }
+      }
+      if (Array.isArray(opts.modality_tags) && opts.modality_tags.length > 0) {
+        return opts.modality_tags;
+      }
+    } catch {
+      // ignore malformed json
+    }
+  }
+  const exactKey = `${providerSlug}:${modelId}`;
+  if (catalogMap && Array.isArray(catalogMap[exactKey])) {
+    return catalogMap[exactKey];
+  }
+  const p = (providerSlug || "").toLowerCase();
+  const m = (modelId || "").toLowerCase();
+  if (
+    p === "gemini" ||
+    p === "antigravity-oauth" ||
+    p === "google-ai-plan" ||
+    m.startsWith("gemini-") ||
+    m.includes("/gemini-")
+  ) {
+    return ["text", "image", "video", "audio", "pdf"];
+  }
+  if (m.includes("omni") || m.includes("realtime")) {
+    return ["text", "image", "video", "audio"];
+  }
+  if (m.includes("audio")) {
+    return ["text", "image", "audio"];
+  }
+  if (p === "anthropic" || m.startsWith("claude-") || m.includes("/claude-")) {
+    return ["text", "image", "video", "pdf"];
+  }
+  if (
+    p === "chatgpt-oauth" ||
+    p === "openai" ||
+    m.startsWith("gpt-6") ||
+    m.startsWith("gpt-5") ||
+    m.startsWith("gpt-4o") ||
+    m.startsWith("gpt-4.1") ||
+    m.includes("/gpt-6") ||
+    m.includes("/gpt-5") ||
+    m.includes("/gpt-4o") ||
+    m.startsWith("o3") ||
+    m.startsWith("o4-") ||
+    m.includes("kimi-k2.5") ||
+    m.includes("vision") ||
+    m.includes("-vl") ||
+    m.includes("glm-4v") ||
+    m.includes("glm-4.6v") ||
+    m.startsWith("grok-4") ||
+    m.includes("/grok-4")
+  ) {
+    return ["text", "image", "video"];
+  }
+  return ["text"];
 }
 
 export interface ProviderSummary {

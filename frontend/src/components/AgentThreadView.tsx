@@ -18,6 +18,7 @@ import {
   MessageSquareDashed,
   Minimize2,
   PanelLeftOpen,
+  Paperclip,
   Pencil,
   Plus,
   Puzzle,
@@ -38,6 +39,7 @@ import {
   LiveRunSnapshot,
   MiniAppRecord,
   PendingApprovalItem,
+  PlanStepItem,
   ProviderCatalogEntry,
   ProviderSummary,
   ProviderTransportOptions,
@@ -47,9 +49,11 @@ import {
   StudioMessageRecord,
   ToolCallTrace,
   TurnTimelineSegment,
+  UploadedMediaAttachment,
+  inferClientModalityTags,
 } from "../types";
 import { MarkdownRenderer } from "./MarkdownRenderer";
-import { resolveArtifactUrl } from "../api/client";
+import { apiPost, resolveArtifactUrl } from "../api/client";
 
 interface AgentThreadViewProps {
   sidebarCollapsed: boolean;
@@ -63,6 +67,7 @@ interface AgentThreadViewProps {
   policy: RoutingPolicyState | null;
   providers: ProviderSummary[];
   providerCatalog: ProviderCatalogEntry[];
+  modelModalityCatalog?: Record<string, string[]>;
   transportTelemetry: IncrementalTransportTelemetry | null;
   detectedLocalClis: DetectedLocalCliAuth[];
   miniApps: MiniAppRecord[];
@@ -86,7 +91,11 @@ interface AgentThreadViewProps {
   onCreateConversation: () => void;
   onSelectDirectorBinding: (providerSlug: string, modelId: string) => void;
   onClearSelectedPart: () => void;
-  onSendPrompt: (prompt: string, isBtw: boolean) => void;
+  onSendPrompt: (
+    prompt: string,
+    isBtw: boolean,
+    uploadedMedia?: UploadedMediaAttachment[]
+  ) => void;
   onEditAndResend: (fromMessageId: number, editedPrompt: string) => void;
   onRegenerateFromAssistant: (assistantMessageId: number, precedingUserPrompt: string) => void;
   onStopRun: (runId: string) => void;
@@ -151,6 +160,7 @@ export const AgentThreadView: React.FC<AgentThreadViewProps> = ({
   policy,
   providers,
   providerCatalog,
+  modelModalityCatalog,
   transportTelemetry,
   detectedLocalClis,
   miniApps,
@@ -198,8 +208,11 @@ export const AgentThreadView: React.FC<AgentThreadViewProps> = ({
   const [editingUserMsgId, setEditingUserMsgId] = useState<number | null>(null);
   const [editingUserText, setEditingUserText] = useState("");
   const [copiedMsgId, setCopiedMsgId] = useState<number | null>(null);
+  const [pendingAttachments, setPendingAttachments] = useState<UploadedMediaAttachment[]>([]);
+  const [uploadingMedia, setUploadingMedia] = useState(false);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -243,16 +256,66 @@ export const AgentThreadView: React.FC<AgentThreadViewProps> = ({
       activeCatalogEntry?.incremental_default ??
       false
     : activeCatalogEntry?.incremental_default ?? false;
+  const activeModalityTags = inferClientModalityTags(
+    activeProviderSlug,
+    activeModelName,
+    modelModalityCatalog,
+    activeProviderObj?.extra_options_json
+  );
 
   const lastUserPrompt =
     [...messages].reverse().find((m) => m.role === "user")?.content_text || "";
 
+  const handleFilesSelected = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    setUploadingMedia(true);
+    try {
+      for (const file of Array.from(files).slice(0, 5)) {
+        const b64 = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ""));
+          reader.onerror = () => reject(reader.error);
+          reader.readAsDataURL(file);
+        });
+        const res = await apiPost("/api/media/upload", {
+          space_id: space?.space_id || 1,
+          filename: file.name,
+          data_base64: b64,
+        });
+        if (res?.ok && res.public_url) {
+          setPendingAttachments((prev) => [
+            ...prev,
+            {
+              filename: res.filename,
+              public_url: res.public_url,
+              media_kind: res.media_kind || "binary",
+              mime_type: res.mime_type || file.type || "application/octet-stream",
+              size_bytes: res.size_bytes || file.size,
+            },
+          ]);
+        } else if (res?.error) {
+          onNotify("error", `附件上传失败: ${res.error}`);
+        }
+      }
+    } catch (e: any) {
+      onNotify("error", `读取附件失败: ${e?.message || e}`);
+    } finally {
+      setUploadingMedia(false);
+      if (fileInputRef.current) fileInputRef.current.value = "";
+    }
+  };
+
   const handleSend = () => {
     const trimmed = input.trim();
-    if (!trimmed) return;
+    if (!trimmed && pendingAttachments.length === 0) return;
     if (!isBtwMode && busy) return;
+    const effectivePrompt =
+      trimmed ||
+      `请查看并分析我上传的媒体文件 (${pendingAttachments.map((a) => a.filename).join(", ")})`;
+    const attached = [...pendingAttachments];
     setInput("");
-    onSendPrompt(trimmed, isBtwMode);
+    setPendingAttachments([]);
+    onSendPrompt(effectivePrompt, isBtwMode, attached);
   };
 
   const copyMessage = (id: number, text: string) => {
@@ -264,11 +327,21 @@ export const AgentThreadView: React.FC<AgentThreadViewProps> = ({
   const friendlyToolLabel = (tc: ToolCallTrace) => {
     switch (tc.name) {
       case "web_search":
-        return `联网搜索 (${tc.arguments?.query || ""})`;
+        return `多源深度联网搜索与阅读 (${tc.arguments?.query || ""})`;
       case "docs_lookup":
         return `查阅在线技术文档 (${tc.arguments?.library_or_topic || ""} · ${tc.arguments?.query || ""})`;
       case "web_extract":
         return `WebXtract 机器学习提取网页 (${tc.arguments?.url || ""})`;
+      case "download_file":
+      case "subagent_download_file":
+        return `下载网络文件至工作区 (${tc.arguments?.save_as || tc.arguments?.url || ""})`;
+      case "inspect_media":
+      case "subagent_inspect_media":
+        return `多模态媒体检视与信号分析 (${tc.arguments?.source || "preview"})`;
+      case "rattle_prove_and_compile":
+      case "subagent_rattle_prove_and_compile":
+      case "prover_compile_rattle_on_colab":
+        return `Colab 实机编译 Rattle (.rt) 与验证 AnTT (.antt) 形式化定理 (${tc.arguments?.preset || "custom"})`;
       case "list_skills":
         return "扫描已启用 Skills 技能库与插件列表";
       case "load_skill":
@@ -654,16 +727,43 @@ export const AgentThreadView: React.FC<AgentThreadViewProps> = ({
       <div key={keyId} className="step-row">
         <button className="step-trigger" onClick={() => toggleStep(keyId)}>
           {isRunning ? (
-            <Loader2 size={13} className="spin-icon" style={{ color: "var(--accent-blue)" }} />
+            <Loader2 size={13} className="spin-icon" style={{ color: "var(--accent-blue)", flexShrink: 0 }} />
           ) : isOpen ? (
-            <ChevronDown size={13} />
+            <ChevronDown size={13} style={{ flexShrink: 0 }} />
           ) : (
-            <ChevronRight size={13} />
+            <ChevronRight size={13} style={{ flexShrink: 0 }} />
           )}
-          <Wrench size={12.5} style={{ opacity: 0.72, flexShrink: 0 }} />
-          <span style={{ color: isFailed ? "var(--accent-danger)" : "inherit" }}>
+          {isRunning ? (
+            <Wrench size={12.5} style={{ opacity: 0.72, flexShrink: 0 }} />
+          ) : isFailed ? (
+            <X size={13} style={{ color: "var(--accent-danger)", flexShrink: 0 }} />
+          ) : (
+            <CheckCircle2
+              size={12.5}
+              style={{ color: "var(--accent-emerald)", opacity: 0.88, flexShrink: 0 }}
+            />
+          )}
+          <span
+            style={{
+              color: isFailed ? "var(--accent-danger)" : "inherit",
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              whiteSpace: "nowrap",
+            }}
+          >
             {friendlyToolLabel(tc)}
           </span>
+          {tc.digest && !isRunning && (
+            <span className="tool-digest-pill tabular">{tc.digest}</span>
+          )}
+          {typeof tc.elapsed_ms === "number" && tc.elapsed_ms >= 200 && !isRunning && (
+            <span
+              className="mono tabular"
+              style={{ fontSize: "10.5px", opacity: 0.55, flexShrink: 0 }}
+            >
+              {(tc.elapsed_ms / 1000).toFixed(1)}s
+            </span>
+          )}
           {tc.progress && isRunning && (
             <span style={{ opacity: 0.68, fontSize: "var(--fs-2xs)" }}>
               — {tc.progress}
@@ -697,6 +797,166 @@ export const AgentThreadView: React.FC<AgentThreadViewProps> = ({
             )}
           </div>
         )}
+      </div>
+    );
+  };
+
+  const renderPlanChecklistCard = (
+    steps: PlanStepItem[],
+    cardKey: string,
+    defaultExpanded: boolean
+  ) => {
+    if (!steps || steps.length === 0) return null;
+    const isOpen = openSteps[cardKey] ?? defaultExpanded;
+    const doneCount = steps.filter(
+      (s) => s.status === "done" || s.status === "skipped"
+    ).length;
+    const activeStep =
+      steps.find((s) => s.status === "in_progress") ||
+      steps.find((s) => s.status === "pending");
+    const allDone = doneCount >= steps.length;
+    const pct = Math.min(100, Math.round((doneCount / Math.max(1, steps.length)) * 100));
+
+    return (
+      <div key={cardKey} className="harness-plan-card">
+        <button className="harness-plan-header" onClick={() => toggleStep(cardKey)}>
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 8,
+              minWidth: 0,
+              flex: 1,
+            }}
+          >
+            {allDone ? (
+              <CheckCircle2
+                size={14}
+                style={{ color: "var(--accent-emerald)", flexShrink: 0 }}
+              />
+            ) : (
+              <Loader2
+                size={13.5}
+                className="spin-icon"
+                style={{ color: "var(--accent-blue)", flexShrink: 0 }}
+              />
+            )}
+            <span style={{ fontWeight: 600, flexShrink: 0 }}>
+              {allDone ? "阶段计划已完成" : "阶段执行进度"}
+            </span>
+            {activeStep && !allDone && (
+              <span
+                style={{
+                  color: "var(--text-secondary)",
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                · {activeStep.title}
+              </span>
+            )}
+          </div>
+
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 7,
+              flexShrink: 0,
+            }}
+          >
+            <span
+              className="mono tabular"
+              style={{
+                fontSize: "11px",
+                color: allDone ? "var(--accent-emerald)" : "var(--text-secondary)",
+                fontWeight: 600,
+              }}
+            >
+              {doneCount}/{steps.length}
+            </span>
+            {isOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+          </div>
+        </button>
+
+        <div className="harness-plan-bar-track">
+          <div className="harness-plan-bar-fill" style={{ width: `${pct}%` }} />
+        </div>
+
+        {isOpen && (
+          <div className="harness-plan-list">
+            {steps.map((st, idx) => {
+              const isStepDone = st.status === "done";
+              const isStepRunning = st.status === "in_progress";
+              const isStepFailed = st.status === "failed";
+              return (
+                <div key={idx} className="harness-plan-step">
+                  {isStepDone ? (
+                    <CheckCircle2
+                      size={13}
+                      style={{ color: "var(--accent-emerald)", flexShrink: 0 }}
+                    />
+                  ) : isStepRunning ? (
+                    <Loader2
+                      size={13}
+                      className="spin-icon"
+                      style={{ color: "var(--accent-blue)", flexShrink: 0 }}
+                    />
+                  ) : isStepFailed ? (
+                    <X
+                      size={13}
+                      style={{ color: "var(--accent-danger)", flexShrink: 0 }}
+                    />
+                  ) : (
+                    <span
+                      style={{
+                        width: 11,
+                        height: 11,
+                        margin: "0 1px",
+                        borderRadius: "50%",
+                        border: "1.5px solid var(--border-strong)",
+                        flexShrink: 0,
+                      }}
+                    />
+                  )}
+                  <span
+                    style={{
+                      color: isStepDone
+                        ? "var(--text-secondary)"
+                        : isStepRunning
+                        ? "var(--text-primary)"
+                        : "var(--text-muted)",
+                      fontWeight: isStepRunning ? 500 : 400,
+                    }}
+                  >
+                    {st.title}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const renderNarrativeRow = (
+    seg: Extract<TurnTimelineSegment, { kind: "narrative" }>,
+    keyId: string
+  ) => {
+    if (!seg.text || !seg.text.trim()) return null;
+    const badgeLabel =
+      seg.phase_badge ||
+      (seg.source === "milestone"
+        ? "系统校验"
+        : seg.source === "commentary"
+        ? "阶段说明"
+        : "阶段小结");
+    return (
+      <div key={keyId} className="status-narrative-row">
+        <span className="status-narrative-badge">{badgeLabel}</span>
+        <span style={{ flex: 1, minWidth: 0, whiteSpace: "pre-wrap" }}>{seg.text}</span>
       </div>
     );
   };
@@ -890,9 +1150,15 @@ export const AgentThreadView: React.FC<AgentThreadViewProps> = ({
           {activeRun && (
             <span
               className="phase-status-pill tabular"
-              title={`${activeRun.phase_detail} (保活心跳 #${activeRun.heartbeat_seq})`}
+              title={`${activeRun.focus_text || activeRun.phase_detail} (保活心跳 #${activeRun.heartbeat_seq})`}
             >
-              <span>{activeRun.phase_label}</span>
+              <span>
+                {activeRun.plan_steps && activeRun.plan_steps.length > 0
+                  ? `${activeRun.phase_label} ${
+                      activeRun.plan_steps.filter((s) => s.status === "done").length
+                    }/${activeRun.plan_steps.length}`
+                  : activeRun.phase_label}
+              </span>
               <span style={{ opacity: 0.72 }}>
                 · {Math.max(1, Math.floor((activeRun.elapsed_ms || 0) / 1000))}s
               </span>
@@ -1357,6 +1623,19 @@ export const AgentThreadView: React.FC<AgentThreadViewProps> = ({
                         ).length;
                         let seenThink = 0;
                         return m.timeline_segments.map((seg: TurnTimelineSegment, sIdx: number) => {
+                          if (seg.kind === "plan") {
+                            return renderPlanChecklistCard(
+                              seg.steps,
+                              `m${m.id}_plan_${sIdx}`,
+                              false
+                            );
+                          }
+                          if (seg.kind === "narrative") {
+                            return renderNarrativeRow(
+                              seg,
+                              `m${m.id}_${seg.segment_id || `nar_${sIdx}`}`
+                            );
+                          }
                           if (seg.kind === "thinking") {
                             if (!seg.text.trim()) return null;
                             seenThink += 1;
@@ -1397,6 +1676,8 @@ export const AgentThreadView: React.FC<AgentThreadViewProps> = ({
                               arguments: seg.arguments,
                               status: seg.status,
                               progress: seg.progress,
+                              digest: seg.digest,
+                              elapsed_ms: seg.elapsed_ms,
                               output_preview: seg.output_preview,
                             },
                             `m${m.id}_${seg.id}`
@@ -1655,14 +1936,31 @@ export const AgentThreadView: React.FC<AgentThreadViewProps> = ({
             );
           })}
 
-          {/* Live Streaming Active Turn (Chronologically Segmented Thinking + Interleaved Tools) */}
+          {/* Live Streaming Active Turn (Step Checklist + Chronologically Segmented Thinking + Status Narratives + Interleaved Tools) */}
           {(showLiveStream || Boolean(activeRun)) && (
             <div className="agent-turn">
+              {activeRun?.plan_steps &&
+                activeRun.plan_steps.length > 0 &&
+                renderPlanChecklistCard(
+                  activeRun.plan_steps,
+                  `live_plan_${activeRun.run_id}`,
+                  true
+                )}
+
               <div className="step-trace-list">
                 {activeRun && activeRun.segments.length > 0 ? (
                   (() => {
                     let liveThinkIdx = 0;
                     return activeRun.segments.map((seg, sIdx) => {
+                      if (seg.kind === "plan") {
+                        return null;
+                      }
+                      if (seg.kind === "narrative") {
+                        return renderNarrativeRow(
+                          seg,
+                          `live_${activeRun.run_id}_${seg.segment_id || `nar_${sIdx}`}`
+                        );
+                      }
                       if (seg.kind === "thinking") {
                         if (!seg.text.trim()) return null;
                         liveThinkIdx += 1;
@@ -1713,6 +2011,8 @@ export const AgentThreadView: React.FC<AgentThreadViewProps> = ({
                           arguments: seg.arguments,
                           status: seg.status,
                           progress: seg.progress,
+                          digest: seg.digest,
+                          elapsed_ms: seg.elapsed_ms,
                           output_preview: seg.output_preview,
                         },
                         `live_${activeRun.run_id}_${seg.id}`
@@ -1752,32 +2052,28 @@ export const AgentThreadView: React.FC<AgentThreadViewProps> = ({
               {(activeRun?.live_text || liveText) ? (
                 <MarkdownRenderer content={activeRun?.live_text || liveText} />
               ) : (
-                (!activeRun || activeRun.segments.length === 0) &&
-                !liveReasoning &&
-                liveTools.length === 0 && (
-                  <div
+                <div className="live-focus-banner">
+                  <Loader2
+                    size={13.5}
+                    className="spin-icon"
+                    style={{ color: "var(--accent-blue)", flexShrink: 0 }}
+                  />
+                  <span
                     style={{
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: 8,
-                      color: "var(--text-muted)",
-                      fontSize: "var(--fs-sm)",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
                     }}
                   >
-                    <Loader2
-                      size={14}
-                      className="spin-icon"
-                      style={{ color: "var(--accent-blue)" }}
-                    />
-                    <span>
-                      {activeRun
-                        ? `${activeRun.phase_detail || activeRun.phase_label}…`
-                        : liveRunId
-                        ? "正在规划步骤…"
-                        : "正在连接模型并发送请求…"}
-                    </span>
-                  </div>
-                )
+                    {activeRun
+                      ? activeRun.focus_text ||
+                        activeRun.phase_detail ||
+                        `${activeRun.phase_label}…`
+                      : liveRunId
+                      ? "正在规划执行步骤…"
+                      : "正在连接模型并发送请求…"}
+                  </span>
+                </div>
               )}
             </div>
           )}
@@ -1890,6 +2186,12 @@ export const AgentThreadView: React.FC<AgentThreadViewProps> = ({
                           const selected =
                             activeProviderSlug === p.provider_slug &&
                             activeModelName === mId;
+                          const mTags = inferClientModalityTags(
+                            p.provider_slug,
+                            mId,
+                            modelModalityCatalog,
+                            p.extra_options_json
+                          );
                           return (
                             <div
                               key={`${p.provider_slug}:${mId}`}
@@ -1900,9 +2202,42 @@ export const AgentThreadView: React.FC<AgentThreadViewProps> = ({
                                 setShowModelMenu(false);
                               }}
                             >
-                              <span className="mono" style={{ fontSize: "var(--fs-xs)" }}>
-                                {mId}
-                              </span>
+                              <div
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  gap: 6,
+                                  overflow: "hidden",
+                                }}
+                              >
+                                <span
+                                  className="mono"
+                                  style={{
+                                    fontSize: "var(--fs-xs)",
+                                    overflow: "hidden",
+                                    textOverflow: "ellipsis",
+                                  }}
+                                >
+                                  {mId}
+                                </span>
+                                {(mTags.includes("image") ||
+                                  mTags.includes("video") ||
+                                  mTags.includes("audio")) && (
+                                  <span
+                                    style={{
+                                      fontSize: 10,
+                                      opacity: 0.78,
+                                      whiteSpace: "nowrap",
+                                      color: "var(--accent-blue)",
+                                    }}
+                                    title={`模态标签: ${mTags.join(", ")}`}
+                                  >
+                                    {mTags.includes("image") ? "图" : ""}
+                                    {mTags.includes("video") ? "·视" : ""}
+                                    {mTags.includes("audio") ? "·音" : ""}
+                                  </span>
+                                )}
+                              </div>
                               {selected && <Check size={13} />}
                             </div>
                           );
@@ -2005,7 +2340,7 @@ export const AgentThreadView: React.FC<AgentThreadViewProps> = ({
             </div>
           )}
 
-          {(selectedPartName || isBtwMode) && (
+          {(selectedPartName || isBtwMode || pendingAttachments.length > 0) && (
             <div
               style={{
                 display: "flex",
@@ -2014,6 +2349,35 @@ export const AgentThreadView: React.FC<AgentThreadViewProps> = ({
                 marginBottom: 8,
               }}
             >
+              {pendingAttachments.map((att, idx) => (
+                <span
+                  key={`${att.public_url}_${idx}`}
+                  className="ghost-pill active"
+                  style={{ height: 25 }}
+                  title={`${att.mime_type} · ${(att.size_bytes / 1024).toFixed(1)} KB`}
+                >
+                  <Paperclip size={11.5} />
+                  <span>
+                    {att.media_kind === "image"
+                      ? "🖼️ "
+                      : att.media_kind === "video"
+                      ? "🎬 "
+                      : att.media_kind === "audio"
+                      ? "🔊 "
+                      : ""}
+                    {att.filename}
+                  </span>
+                  <button
+                    className="icon-btn"
+                    style={{ height: 16, minWidth: 16, padding: 0 }}
+                    onClick={() =>
+                      setPendingAttachments((p) => p.filter((_, i) => i !== idx))
+                    }
+                  >
+                    <X size={11} />
+                  </button>
+                </span>
+              ))}
               {selectedPartName && (
                 <span className="ghost-pill active" style={{ height: 25 }}>
                   <Target size={12} style={{ color: "var(--accent-emerald)" }} />
@@ -2075,6 +2439,26 @@ export const AgentThreadView: React.FC<AgentThreadViewProps> = ({
               >
                 <Cpu size={13.5} />
                 <span className="mono">{activeModelName}</span>
+                {(activeModalityTags.includes("image") ||
+                  activeModalityTags.includes("video") ||
+                  activeModalityTags.includes("audio")) && (
+                  <span
+                    style={{
+                      fontSize: "var(--fs-2xs)",
+                      color: "var(--accent-blue)",
+                      opacity: 0.9,
+                    }}
+                    title={`当前模型支持模态标签: ${activeModalityTags.join(", ")}`}
+                  >
+                    {[
+                      activeModalityTags.includes("image") ? "图" : null,
+                      activeModalityTags.includes("video") ? "视" : null,
+                      activeModalityTags.includes("audio") ? "音" : null,
+                    ]
+                      .filter(Boolean)
+                      .join("/")}
+                  </span>
+                )}
                 {activeIncrementalOn && activeCatalogEntry?.supports_incremental && (
                   <span
                     style={{
@@ -2127,6 +2511,27 @@ export const AgentThreadView: React.FC<AgentThreadViewProps> = ({
                 </span>
               </button>
 
+              <input
+                ref={fileInputRef}
+                type="file"
+                multiple
+                accept="image/*,video/*,audio/*,.pdf,.glb,.stl,.obj"
+                style={{ display: "none" }}
+                onChange={(e) => void handleFilesSelected(e.target.files)}
+              />
+              <button
+                className={`icon-btn ${pendingAttachments.length > 0 ? "active" : ""}`}
+                disabled={uploadingMedia}
+                title="上传图片、渲染图、视频 (.mp4) 或音频 (.wav/.mp3) 让 Agent 按模型模态标签分析"
+                onClick={() => fileInputRef.current?.click()}
+              >
+                {uploadingMedia ? (
+                  <Loader2 size={14.5} className="spin-icon" />
+                ) : (
+                  <Paperclip size={14.5} />
+                )}
+              </button>
+
               <button
                 className={`icon-btn ${isBtwMode ? "active" : ""}`}
                 title="切换 /btw 并发旁路问答"
@@ -2148,7 +2553,10 @@ export const AgentThreadView: React.FC<AgentThreadViewProps> = ({
               ) : (
                 <button
                   className="send-circle-btn"
-                  disabled={!input.trim() || (!isBtwMode && busy)}
+                  disabled={
+                    (!input.trim() && pendingAttachments.length === 0) ||
+                    (!isBtwMode && busy)
+                  }
                   title="发送 (Enter)"
                   onClick={handleSend}
                 >

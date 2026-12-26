@@ -31,6 +31,7 @@ import {
   ToastNotice,
   ToolCallTrace,
   TurnTimelineSegment,
+  UploadedMediaAttachment,
 } from "./types";
 
 export default function App() {
@@ -73,6 +74,9 @@ export default function App() {
   const [installedPlugins, setInstalledPlugins] = useState<PluginManifest[]>([]);
   const [providers, setProviders] = useState<ProviderSummary[]>([]);
   const [providerCatalog, setProviderCatalog] = useState<ProviderCatalogEntry[]>([]);
+  const [modelModalityCatalog, setModelModalityCatalog] = useState<
+    Record<string, string[]>
+  >({});
   const [transportTelemetry, setTransportTelemetry] =
     useState<IncrementalTransportTelemetry | null>(null);
   const [fastcolabStatus, setFastcolabStatus] = useState<FastColabStatusReport | null>(
@@ -87,9 +91,19 @@ export default function App() {
   const [scriptDraft, setScriptDraft] = useState("");
   const [selectedPartName, setSelectedPartName] = useState<string | null>(null);
   const [frame, setFrame] = useState(0);
-  const [totalFrames, setTotalFrames] = useState(72);
+  const [totalFrames, setTotalFrames] = useState(1);
   const [playbackSpeed, setPlaybackSpeed] = useState(1);
   const [isPlaying, setIsPlaying] = useState(false);
+
+  const syncTotalFramesFromScript = (scriptText?: string | null) => {
+    const fm = /frames\s*=\s*(\d+)/.exec(scriptText || "");
+    const parsed = fm ? Math.max(1, parseInt(fm[1], 10)) : 1;
+    setTotalFrames(parsed);
+    if (parsed <= 1) {
+      setIsPlaying(false);
+      setFrame(0);
+    }
+  };
 
   // Per-Conversation Deterministic Run State Machine & Keep-Alive Snapshots (supports concurrent conversations!)
   const [activeRunsByConv, setActiveRunsByConv] = useState<
@@ -187,8 +201,7 @@ export default function App() {
           spaceCacheRef.current[sw.space.space_id] = sw.space;
           setSpace(sw.space);
           setScriptDraft(sw.space.primary_script || "");
-          const fm = /frames\s*=\s*(\d+)/.exec(sw.space.primary_script || "");
-          if (fm) setTotalFrames(Math.max(12, parseInt(fm[1], 10)));
+          syncTotalFramesFromScript(sw.space.primary_script);
           if (Array.isArray(sw.conversations)) {
             setConversations(sw.conversations);
             setConversationsBySpace((prev) => ({
@@ -295,11 +308,12 @@ export default function App() {
       if (switchSeqRef.current !== seq) return;
 
       if (d.space) {
+        setIsPlaying(false);
+        setFrame(0);
         setSpace(d.space);
         activeSpaceIdRef.current = d.space.space_id;
         setScriptDraft(d.space.primary_script || "");
-        const fm = /frames\s*=\s*(\d+)/.exec(d.space.primary_script || "");
-        if (fm) setTotalFrames(Math.max(12, parseInt(fm[1], 10)));
+        syncTotalFramesFromScript(d.space.primary_script);
       }
       if (Array.isArray(d.conversations)) {
         setConversations(d.conversations);
@@ -334,8 +348,7 @@ export default function App() {
         setSpace(data.space);
         activeSpaceIdRef.current = data.space.space_id;
         setScriptDraft(data.space.primary_script || "");
-        const fm = /frames\s*=\s*(\d+)/.exec(data.space.primary_script || "");
-        if (fm) setTotalFrames(Math.max(12, parseInt(fm[1], 10)));
+        syncTotalFramesFromScript(data.space.primary_script);
       }
       setConversations(data.conversations || []);
       if (data.conversations_by_space) {
@@ -364,6 +377,9 @@ export default function App() {
       setMiniApps(data.mini_apps || []);
       setProviders(data.providers || []);
       if (data.provider_catalog) setProviderCatalog(data.provider_catalog);
+      if (data.model_modality_catalog) {
+        setModelModalityCatalog(data.model_modality_catalog);
+      }
       if (data.transport_telemetry) setTransportTelemetry(data.transport_telemetry);
       if (data.fastcolab_status) setFastcolabStatus(data.fastcolab_status);
       setDetectedLocalClis(data.detected_local_clis || []);
@@ -425,6 +441,18 @@ export default function App() {
             void loadBootstrap(activeSpaceIdRef.current, activeConvIdRef.current);
             return;
           }
+          if (
+            evKind === "model_oauth_completed" ||
+            evKind === "model.oauth_completed"
+          ) {
+            const label = ev.account_label ? ` (${ev.account_label})` : "";
+            pushToast(
+              "success",
+              `模型渠道 OAuth 授权成功：${ev.display_name || ev.provider_slug}${label}`
+            );
+            void loadBootstrap(activeSpaceIdRef.current, activeConvIdRef.current);
+            return;
+          }
 
           switch (evKind) {
             case "active_runs_snapshot":
@@ -445,6 +473,8 @@ export default function App() {
                     phase: "planning",
                     phase_label: "规划上下文",
                     phase_detail: "正在规划推理步骤",
+                    focus_text: prev[ev.conversation_id]?.focus_text || "正在分析需求并规划执行阶段…",
+                    plan_steps: prev[ev.conversation_id]?.plan_steps || [],
                     step_index: 0,
                     model_used: ev.model_used || "",
                     regime_used: ev.regime_used || "Auto",
@@ -509,22 +539,78 @@ export default function App() {
                     segments: [],
                     live_text: "",
                   };
-                  return {
-                    ...prev,
-                    [ev.conversation_id]: {
-                      ...base,
-                      phase: ev.phase || base.phase,
-                      phase_label: ev.phase_label || base.phase_label,
-                      phase_detail: ev.phase_detail || base.phase_detail,
-                      step_index: ev.step_index ?? base.step_index,
-                      elapsed_ms: ev.elapsed_ms ?? base.elapsed_ms,
-                      heartbeat_seq: ev.heartbeat_seq ?? base.heartbeat_seq,
-                      last_heartbeat_ms: Date.now(),
-                    },
-                  };
-                });
-              }
-              break;
+                    return {
+                      ...prev,
+                      [ev.conversation_id]: {
+                        ...base,
+                        phase: ev.phase || base.phase,
+                        phase_label: ev.phase_label || base.phase_label,
+                        phase_detail: ev.phase_detail || base.phase_detail,
+                        focus_text: ev.focus_text || base.focus_text,
+                        step_index: ev.step_index ?? base.step_index,
+                        elapsed_ms: ev.elapsed_ms ?? base.elapsed_ms,
+                        heartbeat_seq: ev.heartbeat_seq ?? base.heartbeat_seq,
+                        last_heartbeat_ms: Date.now(),
+                      },
+                    };
+                  });
+                }
+                break;
+
+              case "progress_updated":
+                if (ev.conversation_id) {
+                  setActiveRunsByConv((prev) => {
+                    const now = Date.now();
+                    const cur: LiveRunSnapshot = prev[ev.conversation_id] || {
+                      run_id: ev.run_id,
+                      space_id: ev.space_id || activeSpaceIdRef.current,
+                      conversation_id: ev.conversation_id,
+                      phase: "reasoning",
+                      phase_label: "执行中",
+                      phase_detail: ev.focus_text || "执行中",
+                      focus_text: ev.focus_text || "",
+                      plan_steps: [],
+                      step_index: 0,
+                      model_used: "",
+                      regime_used: "Auto",
+                      started_at_ms: now,
+                      last_activity_ms: now,
+                      last_heartbeat_ms: now,
+                      elapsed_ms: 0,
+                      heartbeat_seq: 0,
+                      segments: [],
+                      live_text: "",
+                    };
+                    const nextSegs: TurnTimelineSegment[] = cur.segments.map((s) =>
+                      s.kind === "thinking" ? { ...s, finished: true } : s
+                    );
+                    if (ev.narrative && ev.narrative.kind === "narrative") {
+                      const alreadyHas = nextSegs.some(
+                        (s) =>
+                          s.kind === "narrative" &&
+                          s.segment_id === ev.narrative.segment_id
+                      );
+                      if (!alreadyHas) {
+                        nextSegs.push(ev.narrative);
+                      }
+                    }
+                    return {
+                      ...prev,
+                      [ev.conversation_id]: {
+                        ...cur,
+                        focus_text: ev.focus_text || cur.focus_text,
+                        phase_detail: ev.focus_text || cur.phase_detail,
+                        plan_steps: Array.isArray(ev.plan_steps)
+                          ? ev.plan_steps
+                          : cur.plan_steps,
+                        last_activity_ms: now,
+                        segments: nextSegs,
+                        live_text: ev.clear_live_text ? "" : cur.live_text,
+                      },
+                    };
+                  });
+                }
+                break;
 
             case "reasoning_delta":
               if (ev.conversation_id) {
@@ -654,6 +740,8 @@ export default function App() {
                       ? {
                           ...s,
                           status: ev.failed ? "failed" : "completed",
+                          digest: ev.digest ?? s.digest,
+                          elapsed_ms: ev.elapsed_ms ?? s.elapsed_ms,
                           output_preview: ev.output_preview,
                         }
                       : s
@@ -694,6 +782,8 @@ export default function App() {
             case "scene_artifact_updated":
               if (ev.space_id === activeSpaceIdRef.current) {
                 setArtifactOpen(true);
+                setIsPlaying(false);
+                setFrame(0);
                 setSpace((prev) => {
                   if (!prev) return prev;
                   const nextSpace = {
@@ -791,7 +881,7 @@ export default function App() {
   }, [Object.keys(activeRunsByConv).join(",")]);
 
   useEffect(() => {
-    if (!isPlaying) return;
+    if (!isPlaying || totalFrames <= 1) return;
     const fps = space?.choreography?.fps || 24;
     const intervalMs = Math.max(16, Math.round(1000 / (fps * playbackSpeed)));
     const timer = setInterval(() => {
@@ -802,13 +892,21 @@ export default function App() {
 
   // ==================== Actions ====================
 
-  const handleSendPrompt = async (prompt: string, isBtw: boolean) => {
+  const handleSendPrompt = async (
+    prompt: string,
+    isBtw: boolean,
+    uploadedMedia?: UploadedMediaAttachment[]
+  ) => {
     if (!space) return;
     const targetSpaceId = space.space_id;
     const targetConvId = activeConvIdRef.current || activeConversationId;
+    const attachNote =
+      uploadedMedia && uploadedMedia.length > 0
+        ? ` [📎 附件: ${uploadedMedia.map((u) => u.filename).join(", ")}]`
+        : "";
     const displayText = selectedPartName
-      ? `[🎯 选中部件 \`${selectedPartName}\`] ${prompt}`
-      : prompt;
+      ? `[🎯 选中部件 \`${selectedPartName}\`] ${prompt}${attachNote}`
+      : `${prompt}${attachNote}`;
 
     // 1. Optimistically render the user's message immediately (0 ms latency!)
     const optimisticUserMsg: StudioMessageRecord = {
@@ -890,6 +988,7 @@ export default function App() {
         prompt,
         current_script: scriptDraft,
         target_part: selectedPartName,
+        uploaded_media: (uploadedMedia || []).map((u) => u.public_url),
         async_dispatch: true,
       });
 
@@ -968,9 +1067,10 @@ export default function App() {
         generate_preview: withPreview,
       });
       if (data.space) {
+        setIsPlaying(false);
+        setFrame(0);
         setSpace(data.space);
-        const fm = /frames\s*=\s*(\d+)/.exec(data.space.primary_script || "");
-        if (fm) setTotalFrames(Math.max(12, parseInt(fm[1], 10)));
+        syncTotalFramesFromScript(data.space.primary_script);
         pushToast(
           data.space.watertight_ok ? "success" : "info",
           data.space.watertight_ok
@@ -1132,6 +1232,7 @@ export default function App() {
             policy={policy}
             providers={providers}
             providerCatalog={providerCatalog}
+            modelModalityCatalog={modelModalityCatalog}
             transportTelemetry={transportTelemetry}
             detectedLocalClis={detectedLocalClis}
             miniApps={miniApps.filter(

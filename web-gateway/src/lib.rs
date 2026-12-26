@@ -4,8 +4,12 @@ pub mod agents;
 pub mod codex_provider;
 pub mod embedded;
 pub mod fastcolab_bridge;
+pub mod google_oauth_protocols;
 pub mod jcode_providers;
+pub mod modality;
+pub mod native_colab;
 pub mod ptc_js;
+pub mod rattle_colab;
 pub mod routing;
 pub mod runtime_bus;
 pub mod skills_plugins;
@@ -98,25 +102,17 @@ pub fn build_shared_context(root: PathBuf) -> Result<Arc<GatewaySharedContext>, 
         &master_key,
     )?);
 
-    // Prefer repo `vendor/bob` in dev mode; otherwise transparently self-extract embedded `bob` + `fastcolab` + `colab_gpu_dispatcher.py`!
+    // Prefer repo `vendor/bob` in dev mode; otherwise transparently self-extract embedded `bob` + `fastcolab`!
     let repo_bob_dir = root.join("vendor").join("bob");
     let expected_bob = repo_bob_dir.join(if cfg!(windows) {
         "bob-windows-x86_64.exe"
     } else {
         "bob-linux-x86_64"
     });
-    let (vendor_bob_dir, colab_dispatcher_py) = if expected_bob.exists() {
-        (
-            repo_bob_dir,
-            root.join("cartridges")
-                .join("cartridge-3d-studio")
-                .join("colab-optix-worker")
-                .join("colab_gpu_dispatcher.py"),
-        )
+    let vendor_bob_dir = if expected_bob.exists() {
+        repo_bob_dir
     } else {
-        let extracted = embedded::ensure_embedded_runtime_extracted(&storage_dir)?;
-        let disp = extracted.join("colab_gpu_dispatcher.py");
-        (extracted, disp)
+        embedded::ensure_embedded_runtime_extracted(&storage_dir)?
     };
 
     let mut registry = CartridgeRegistry::new();
@@ -133,7 +129,6 @@ pub fn build_shared_context(root: PathBuf) -> Result<Arc<GatewaySharedContext>, 
         workspace_root: root.clone(),
         artifacts_dir,
         vendor_bob_dir,
-        colab_dispatcher_py,
         subagent_sessions: Mutex::new(HashMap::new()),
         subagent_waiters: Mutex::new(HashMap::new()),
     });
@@ -371,12 +366,15 @@ async fn decoupled_cors_middleware(req: Request, next: AxumNext) -> Response {
 }
 
 pub fn build_axum_router(ctx: Arc<GatewaySharedContext>) -> AxumRouter {
+    rattle_colab::spawn_background_rattle_lease_reaper(ctx.runtime.workspace_root.clone());
     AxumRouter::new()
         .route("/", get(serve_embedded_root))
         .route("/index.html", get(serve_embedded_root))
         .route("/api/health", get(api_service_health))
         .route("/up", get(|| async { "OK" }))
         .route("/artifacts/{file}", get(serve_generated_artifact))
+        .route("/downloads/{space_id}/{file}", get(serve_downloaded_file))
+        .route("/uploads/{space_id}/{file}", get(serve_uploaded_file))
         // Bootstrap, Workspaces, Revisions & Multi-Conversations
         .route("/api/bootstrap", get(api_bootstrap))
         .route("/api/spaces/switch", get(api_space_switch))
@@ -411,10 +409,16 @@ pub fn build_axum_router(ctx: Arc<GatewaySharedContext>) -> AxumRouter {
         .route("/api/agent/btw", post(api_agent_btw))
         .route("/api/agent/compact", post(api_agent_compact))
         .route("/api/agent/tasks/cancel", post(api_agent_cancel_task))
-        // Live Web Search, Technical Documentation Lookup, & Built-in `taehnkim/webxtract` Extraction
+        // Live Web Search, Technical Documentation Lookup, `taehnkim/webxtract` Extraction, File Download, Multimodal Inspect & Colab Rattle Prover
         .route("/api/web/search", post(api_web_search))
         .route("/api/web/docs", post(api_web_docs))
         .route("/api/web/extract", post(api_web_extract))
+        .route("/api/web/download", post(api_web_download))
+        .route("/api/media/upload", post(api_media_upload))
+        .route("/api/media/inspect", post(api_media_inspect))
+        .route("/api/rattle/verify", post(api_rattle_verify))
+        .route("/api/rattle/lease", get(api_rattle_lease_status))
+        .route("/api/rattle/release", post(api_rattle_release_lease))
         // Skills (`SKILL.md`) & Hot-Pluggable Plugin Manager (GitHub / URL / Featured Catalog)
         .route("/api/extensions/catalog", get(api_extensions_catalog))
         .route("/api/skills/detail", get(api_skill_detail))
@@ -524,21 +528,74 @@ async fn serve_generated_artifact(
     serve_static_file(&ctx.runtime.artifacts_dir.join(&file)).await
 }
 
+async fn serve_downloaded_file(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    AxumPath((space_id, file)): AxumPath<(i64, String)>,
+) -> Response {
+    let clean = PathBuf::from(&file);
+    if clean.components().count() != 1 {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let path = ctx
+        .runtime
+        .workspace_root
+        .join("storage")
+        .join("downloads")
+        .join(format!("space_{}", space_id.max(1)))
+        .join(&file);
+    serve_static_file(&path).await
+}
+
+async fn serve_uploaded_file(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    AxumPath((space_id, file)): AxumPath<(i64, String)>,
+) -> Response {
+    let clean = PathBuf::from(&file);
+    if clean.components().count() != 1 {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let path = ctx
+        .runtime
+        .workspace_root
+        .join("storage")
+        .join("uploads")
+        .join(format!("space_{}", space_id.max(1)))
+        .join(&file);
+    serve_static_file(&path).await
+}
+
 async fn serve_static_file(path: &std::path::Path) -> Response {
     let Ok(bytes) = tokio::fs::read(path).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let mime = match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
-        "js" => "application/javascript; charset=utf-8",
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mime = match ext.as_str() {
+        "js" | "mjs" => "application/javascript; charset=utf-8",
         "css" => "text/css; charset=utf-8",
         "html" => "text/html; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "md" | "txt" | "rt" | "antt" | "pipe" => "text/plain; charset=utf-8",
         "glb" => "model/gltf-binary",
         "stl" => "model/stl",
         "obj" => "text/plain; charset=utf-8",
         "3mf" => "model/3mf",
         "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
         "gif" => "image/gif",
         "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "wav" => "audio/wav",
+        "mp3" => "audio/mpeg",
+        "ogg" => "audio/ogg",
+        "flac" => "audio/flac",
+        "m4a" => "audio/mp4",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
         "svg" => "image/svg+xml",
         "csv" => "text/csv; charset=utf-8",
         _ => "application/octet-stream",
@@ -688,6 +745,7 @@ async fn api_bootstrap(
     let active_runs = ctx.runtime.event_bus.list_active_runs();
     let skills = skills_plugins::list_skills(&ctx.runtime.workspace_root, true);
     let installed_plugins = skills_plugins::list_installed_plugins(&ctx.runtime.workspace_root);
+    let model_modality_catalog = modality::build_modality_catalog_snapshot(&ctx.runtime.store);
 
     Json(json!({
         "cartridges": cartridges,
@@ -706,6 +764,7 @@ async fn api_bootstrap(
         "deferred_tools": ctx.runtime.deferred_tools.list_all(),
         "providers": providers,
         "provider_catalog": jcode_providers::JCODE_PROVIDER_CATALOG,
+        "model_modality_catalog": model_modality_catalog,
         "transport_telemetry": transport_telemetry,
         "fastcolab_status": fastcolab_status,
         "detected_local_clis": detected_local_clis,
@@ -1404,6 +1463,8 @@ struct AgentRunInput {
     target_part: Option<String>,
     #[serde(default)]
     async_dispatch: Option<bool>,
+    #[serde(default)]
+    uploaded_media: Vec<String>,
 }
 
 async fn api_agent_active_runs(
@@ -1447,7 +1508,20 @@ async fn api_agent_run(
     let app_inner = ctx.laravel_app.clone();
     let rt = ctx.runtime.clone();
     let cart_id = input.cartridge_id.clone();
-    let prompt = input.prompt.clone();
+    let prompt = if input.uploaded_media.is_empty() {
+        input.prompt.clone()
+    } else {
+        format!(
+            "{}\n\n<user_attached_media_files>\n{}\n(Call `inspect_media` on each attached path/URL to examine image, video, or audio content according to model modality tags!)\n</user_attached_media_files>",
+            input.prompt,
+            input
+                .uploaded_media
+                .iter()
+                .map(|u| format!("- {u}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        )
+    };
     let cur_script = input.current_script.clone();
     let conv_id_opt = if resolved_cid.is_empty() {
         None
@@ -1487,7 +1561,11 @@ async fn api_agent_run(
                 store_for_title
                     .auto_title_conversation_if_default(&out.conversation_id, &prompt_for_title);
             }
-            Err(err_msg) if is_async_spawn && !async_err_cid.is_empty() => {
+            Err(err_msg)
+                if is_async_spawn
+                    && !async_err_cid.is_empty()
+                    && !err_msg.starts_with("[PARTIAL_SAVED]") =>
+            {
                 let _ = store_for_title.append_studio_message(
                     &async_err_cid,
                     async_err_sid,
@@ -1766,7 +1844,48 @@ async fn api_agent_cancel_task(
 
 // ==================== Model Vault, Real OAuth PKCE, Local CLI Import & Live Ping ====================
 
-async fn api_oauth_start(State(ctx): State<Arc<GatewaySharedContext>>) -> Json<Value> {
+#[derive(Deserialize, Default)]
+struct OAuthStartInput {
+    #[serde(default)]
+    provider_slug: Option<String>,
+    #[serde(default)]
+    client_id: Option<String>,
+    #[serde(default)]
+    client_secret: Option<String>,
+}
+
+async fn api_oauth_start(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    maybe_input: Option<Json<OAuthStartInput>>,
+) -> Json<Value> {
+    let input = maybe_input.map(|Json(b)| b).unwrap_or_default();
+    let requested_slug = input
+        .provider_slug
+        .unwrap_or_else(|| "chatgpt-oauth".to_string());
+
+    if google_oauth_protocols::is_google_oauth_provider_slug(&requested_slug) {
+        return match google_oauth_protocols::start_google_oauth_flow(
+            &requested_slug,
+            input.client_id.as_deref(),
+            input.client_secret.as_deref(),
+            ctx.runtime.store.clone(),
+            ctx.runtime.event_bus.clone(),
+        )
+        .await
+        {
+            Ok(v) => Json(v),
+            Err(e) => {
+                let missing_client = e.starts_with("MISSING_OAUTH_CLIENT:");
+                let clean_err = e.strip_prefix("MISSING_OAUTH_CLIENT:").unwrap_or(&e);
+                Json(json!({
+                    "ok": false,
+                    "missing_oauth_client": missing_client,
+                    "error": clean_err,
+                }))
+            }
+        };
+    }
+
     let challenge = OAuthPkceChallenge::generate(
         OPENAI_CODEX_PUBLIC_CLIENT_ID,
         OPENAI_OAUTH_AUTHORIZE_URL,
@@ -1774,14 +1893,20 @@ async fn api_oauth_start(State(ctx): State<Arc<GatewaySharedContext>>) -> Json<V
     );
     *ctx.latest_oauth_challenge.lock().unwrap() = Some(challenge.clone());
     Json(json!({
+        "ok": true,
+        "provider_slug": "chatgpt-oauth",
         "authorize_url": challenge.authorize_url,
+        "redirect_uri": challenge.redirect_uri,
         "state": challenge.state,
         "code_challenge": challenge.code_challenge,
+        "auto_loopback": false,
     }))
 }
 
 #[derive(Deserialize)]
 struct OAuthCompleteInput {
+    #[serde(default)]
+    provider_slug: Option<String>,
     callback_url_or_code: String,
 }
 
@@ -1789,6 +1914,40 @@ async fn api_oauth_complete(
     State(ctx): State<Arc<GatewaySharedContext>>,
     Json(input): Json<OAuthCompleteInput>,
 ) -> Json<Value> {
+    let requested_slug = input
+        .provider_slug
+        .as_deref()
+        .unwrap_or("chatgpt-oauth")
+        .trim();
+
+    if google_oauth_protocols::is_google_oauth_provider_slug(requested_slug) {
+        return match google_oauth_protocols::complete_google_oauth_from_input(
+            requested_slug,
+            &input.callback_url_or_code,
+            &ctx.runtime.store,
+        )
+        .await
+        {
+            Ok(v) => {
+                ctx.runtime
+                    .event_bus
+                    .emit(StudioSseEvent::ModelOAuthCompleted {
+                        provider_slug: v["provider_slug"]
+                            .as_str()
+                            .unwrap_or(requested_slug)
+                            .to_string(),
+                        display_name: v["display_name"]
+                            .as_str()
+                            .unwrap_or(requested_slug)
+                            .to_string(),
+                        account_label: v["account_label"].as_str().map(ToOwned::to_owned),
+                    });
+                Json(v)
+            }
+            Err(e) => Json(json!({ "ok": false, "error": e })),
+        };
+    }
+
     let (code, pasted_state) =
         match OAuthPkceChallenge::parse_pasted_callback_or_code(&input.callback_url_or_code) {
             Ok(pair) => pair,
@@ -2009,15 +2168,27 @@ async fn api_fetch_provider_models(
         .unwrap_or_default();
     let acct = saved.as_ref().and_then(|a| a.account_id.as_deref());
 
-    match jcode_providers::fetch_live_provider_models(
-        &input.provider_slug,
-        &base_url,
-        &auth_kind,
-        &secret,
-        acct,
-    )
-    .await
-    {
+    let fetch_res = if google_oauth_protocols::is_google_oauth_provider_slug(&input.provider_slug) {
+        google_oauth_protocols::fetch_google_oauth_provider_models(
+            Some(&ctx.runtime.store),
+            &input.provider_slug,
+            &base_url,
+            &secret,
+            acct,
+        )
+        .await
+    } else {
+        jcode_providers::fetch_live_provider_models(
+            &input.provider_slug,
+            &base_url,
+            &auth_kind,
+            &secret,
+            acct,
+        )
+        .await
+    };
+
+    match fetch_res {
         Ok(catalog) => {
             if saved.is_some() && !catalog.models.is_empty() {
                 let _ = ctx
@@ -2031,6 +2202,7 @@ async fn api_fetch_provider_models(
                 "models": catalog.models,
                 "source": catalog.source,
                 "note": catalog.note,
+                "model_modality_catalog": modality::build_modality_catalog_snapshot(&ctx.runtime.store),
             }))
         }
         Err(e) => Json(json!({ "ok": false, "error": e })),
@@ -2053,6 +2225,9 @@ async fn api_disconnect_provider(
     State(ctx): State<Arc<GatewaySharedContext>>,
     Json(input): Json<DisconnectProviderInput>,
 ) -> Json<Value> {
+    if let Ok(Some(saved)) = ctx.runtime.store.decrypt_provider_full(&input.provider_slug) {
+        google_oauth_protocols::revoke_google_oauth_if_applicable(&saved).await;
+    }
     let res = ctx.runtime.store.disconnect_provider(&input.provider_slug);
     Json(json!({ "ok": res.is_ok() }))
 }
@@ -2288,163 +2463,23 @@ async fn api_fastcolab_sync(
 }
 
 async fn api_colab_status() -> Json<Value> {
-    let colab_exe = fastcolab_bridge::resolve_upstream_colab_binary();
-    let colab_py = fastcolab_bridge::resolve_colab_cli_python();
-
-    // 1. Prefer direct structured SDK query via google-colab-cli 0.8.1 Python environment
-    if let Some(ref py_path) = colab_py {
-        let probe_py = concat!(
-            "import json\n",
-            "from colab_cli.common import state\n",
-            "from colab_cli.client import AssignmentVariant\n",
-            "info = state.client.get_consumption_user_info()\n",
-            "assigns = state.client.list_assignments()\n",
-            "gpu_cnt = sum(1 for a in assigns if getattr(a, 'variant', None) == AssignmentVariant.GPU)\n",
-            "cpu_cnt = len(assigns) - gpu_cnt\n",
-            "print(json.dumps({\n",
-            "  'paid_cu_balance': round(float(info.paid_compute_units_balance), 2),\n",
-            "  'burn_rate_hourly': round(float(info.consumption_rate_hourly), 2),\n",
-            "  'active_assignments': int(info.assignments_count),\n",
-            "  'active_gpu_sessions': gpu_cnt,\n",
-            "  'protected_cpu_sessions': cpu_cnt,\n",
-            "}))\n"
-        );
-        if let Ok(Ok(o)) = tokio::time::timeout(
-            Duration::from_secs(12),
-            tokio::process::Command::new(py_path)
-                .arg("-c")
-                .arg(probe_py)
-                .output(),
-        )
-        .await
-        {
-            if o.status.success() {
-                let txt = String::from_utf8_lossy(&o.stdout);
-                if let Ok(v) = serde_json::from_str::<Value>(txt.lines().last().unwrap_or("{}")) {
-                    return Json(json!({
-                        "ok": true,
-                        "cli_available": true,
-                        "paid_cu_balance": v["paid_cu_balance"],
-                        "burn_rate_hourly": v["burn_rate_hourly"],
-                        "active_assignments": v["active_assignments"],
-                        "active_gpu_sessions": v["active_gpu_sessions"],
-                        "protected_cpu_sessions": v["protected_cpu_sessions"],
-                    }));
-                }
-            }
-        }
-    }
-
-    // 2. Fallback: parse `colab usage` plain text output (NO `--json` flag in google-colab-cli 0.8.1!)
-    let Some(colab_exe) = colab_exe else {
-        return Json(json!({
-            "ok": true,
-            "cli_available": false,
-            "note": "google-colab-cli not installed on this host; dry-run bundle packager active."
-        }));
-    };
-    let usage = tokio::time::timeout(
-        Duration::from_secs(10),
-        tokio::process::Command::new(&colab_exe)
-            .arg("usage")
-            .output(),
-    )
-    .await;
-    match usage {
-        Ok(Ok(o)) if o.status.success() => {
-            let txt = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            let mut balance: Option<f64> = None;
-            let mut rate: Option<f64> = None;
-            let mut active: Option<i64> = None;
-            for line in txt.lines() {
-                let l = line.trim();
-                if let Some(rest) = l.strip_prefix("Current balance:") {
-                    balance = rest
-                        .split_whitespace()
-                        .next()
-                        .and_then(|n| n.parse::<f64>().ok());
-                } else if let Some(rest) = l.strip_prefix("Usage rate:") {
-                    rate = rest
-                        .trim()
-                        .trim_end_matches("/hr")
-                        .parse::<f64>()
-                        .ok();
-                } else if let Some(rest) = l.strip_prefix("Active assignments:") {
-                    active = rest.trim().parse::<i64>().ok();
-                }
-            }
-            Json(json!({
-                "ok": true,
-                "cli_available": true,
-                "paid_cu_balance": balance,
-                "burn_rate_hourly": rate,
-                "active_assignments": active,
-                "raw_text": txt,
-            }))
-        }
-        Ok(Ok(o)) => Json(json!({
-            "ok": false,
-            "cli_available": true,
-            "error": String::from_utf8_lossy(&o.stderr).trim(),
-        })),
-        _ => Json(json!({
-            "ok": false,
-            "cli_available": true,
-            "error": "colab usage query timed out"
-        })),
-    }
+    Json(native_colab::query_colab_status_native().await)
 }
 
-async fn api_colab_emergency_release() -> Json<Value> {
-    // Strictly releases ONLY `AssignmentVariant.GPU` sessions using official `colab_cli 0.8.1` API,
-    // NEVER touching `AssignmentVariant.DEFAULT` resident CPU watchdogs!
-    let Some(colab_py) = fastcolab_bridge::resolve_colab_cli_python() else {
-        return Json(json!({
-            "ok": false,
-            "error": "google-colab-cli python environment not found on this host"
-        }));
-    };
-    let script = concat!(
-        "import json\n",
-        "from colab_cli.common import state\n",
-        "from colab_cli.client import AssignmentVariant\n",
-        "released = []\n",
-        "protected_cpu = 0\n",
-        "for a in state.client.list_assignments():\n",
-        "    if getattr(a, 'variant', None) == AssignmentVariant.GPU:\n",
-        "        state.client.unassign(a.endpoint)\n",
-        "        released.append(a.endpoint)\n",
-        "    else:\n",
-        "        protected_cpu += 1\n",
-        "info = state.client.get_consumption_user_info()\n",
-        "print(json.dumps({\n",
-        "    'released_gpu_endpoints': released,\n",
-        "    'protected_cpu_preserved': protected_cpu,\n",
-        "    'paid_cu_balance': round(float(info.paid_compute_units_balance), 2),\n",
-        "    'burn_rate_hourly': round(float(info.consumption_rate_hourly), 2),\n",
-        "}))\n"
-    );
-    let out = tokio::time::timeout(
-        Duration::from_secs(15),
-        tokio::process::Command::new(&colab_py)
-            .arg("-c")
-            .arg(script)
-            .output(),
-    )
-    .await;
-
-    match out {
-        Ok(Ok(o)) if o.status.success() => {
-            let txt = String::from_utf8_lossy(&o.stdout);
-            let parsed: Value = serde_json::from_str(txt.lines().last().unwrap_or("{}"))
-                .unwrap_or_else(|_| json!({}));
-            Json(json!({ "ok": true, "result": parsed }))
-        }
-        Ok(Ok(o)) => Json(json!({
-            "ok": false,
-            "error": String::from_utf8_lossy(&o.stderr).trim(),
+async fn api_colab_emergency_release(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+) -> Json<Value> {
+    match native_colab::emergency_release_all_gpus_native(&ctx.runtime.workspace_root).await {
+        Ok(parsed) => Json(json!({
+            "ok": true,
+            "engine": "native_rust_fastcolab",
+            "result": parsed,
         })),
-        _ => Json(json!({ "ok": false, "error": "Emergency GPU release timed out" })),
+        Err(e) => Json(json!({
+            "ok": false,
+            "engine": "native_rust_fastcolab",
+            "error": e,
+        })),
     }
 }
 
@@ -2476,16 +2511,194 @@ struct WebSearchInput {
     query: String,
     max_results: Option<usize>,
     domain_filter: Option<String>,
+    deep_read_top_k: Option<usize>,
 }
 
-async fn api_web_search(Json(input): Json<WebSearchInput>) -> Json<Value> {
-    match web_intel::web_search_live(
+async fn api_web_search(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<WebSearchInput>,
+) -> Json<Value> {
+    match web_intel::web_search_deep(
+        Some(&ctx.runtime.workspace_root),
         &input.query,
-        input.max_results.unwrap_or(6),
+        input.max_results.unwrap_or(8),
         input.domain_filter.as_deref(),
+        input.deep_read_top_k.unwrap_or(2),
     )
     .await
     {
+        Ok(v) => Json(v),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
+struct WebDownloadInput {
+    url: String,
+    #[serde(default = "default_space_one_api")]
+    space_id: i64,
+    save_as: Option<String>,
+}
+
+fn default_space_one_api() -> i64 {
+    1
+}
+
+async fn api_web_download(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<WebDownloadInput>,
+) -> Json<Value> {
+    match web_intel::download_file_to_workspace(
+        &ctx.runtime.workspace_root,
+        input.space_id,
+        &input.url,
+        input.save_as.as_deref(),
+        None,
+    )
+    .await
+    {
+        Ok(rep) => Json(serde_json::to_value(rep).unwrap_or_else(|_| json!({ "ok": false }))),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
+struct MediaUploadInput {
+    #[serde(default = "default_space_one_api")]
+    space_id: i64,
+    filename: String,
+    data_base64: String,
+}
+
+async fn api_media_upload(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<MediaUploadInput>,
+) -> Json<Value> {
+    use base64::Engine as _;
+    let raw_b64 = input
+        .data_base64
+        .split_once(";base64,")
+        .map(|(_, b)| b)
+        .unwrap_or(input.data_base64.trim());
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(raw_b64) else {
+        return Json(json!({ "ok": false, "error": "Invalid base64 media payload" }));
+    };
+    if bytes.len() > 50 * 1024 * 1024 {
+        return Json(json!({ "ok": false, "error": "Uploaded media exceeds 50 MB limit" }));
+    }
+    let (mime_type, media_kind, ext) =
+        web_intel::detect_mime_and_kind(&bytes[..bytes.len().min(4096)], "", &input.filename);
+    let safe_name = web_intel::sanitize_download_filename(&input.filename, ext);
+    let uploads_dir = ctx
+        .runtime
+        .workspace_root
+        .join("storage")
+        .join("uploads")
+        .join(format!("space_{}", input.space_id.max(1)));
+    if let Err(e) = tokio::fs::create_dir_all(&uploads_dir).await {
+        return Json(json!({ "ok": false, "error": format!("Create uploads dir failed: {e}") }));
+    }
+    let dest = uploads_dir.join(&safe_name);
+    if let Err(e) = tokio::fs::write(&dest, &bytes).await {
+        return Json(json!({ "ok": false, "error": format!("Write upload failed: {e}") }));
+    }
+    let public_url = format!("/uploads/{}/{safe_name}", input.space_id.max(1));
+    Json(json!({
+        "ok": true,
+        "filename": safe_name,
+        "saved_path": dest.display().to_string(),
+        "public_url": public_url,
+        "mime_type": mime_type,
+        "media_kind": media_kind,
+        "size_bytes": bytes.len(),
+    }))
+}
+
+#[derive(Deserialize)]
+struct MediaInspectInput {
+    #[serde(default = "default_space_one_api")]
+    space_id: i64,
+    source: String,
+    question: Option<String>,
+    #[serde(default = "default_true_api")]
+    allow_vault_fallback: bool,
+}
+
+fn default_true_api() -> bool {
+    true
+}
+
+async fn api_media_inspect(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<MediaInspectInput>,
+) -> Json<Value> {
+    let policy = ctx
+        .runtime
+        .store
+        .get_routing_policy(input.space_id)
+        .unwrap_or_default();
+    let bind = policy.matrix.director_coordinator.clone();
+    let Ok(Some((auth, active_bind))) = agents::resolve_live_provider_for_role(
+        &ctx.runtime.store,
+        &bind,
+        false,
+        false,
+    ) else {
+        return Json(json!({ "ok": false, "error": "No connected AI provider in Vault" }));
+    };
+    let rt = ctx.runtime.clone();
+    let res = ctx
+        .laravel_app
+        .scope(async move || {
+            modality::inspect_workspace_media(
+                &rt.workspace_root,
+                &rt.vendor_bob_dir,
+                &rt.artifacts_dir,
+                &rt.store,
+                input.space_id,
+                &auth,
+                &active_bind.model_id,
+                &input.source,
+                input.question.as_deref(),
+                input.allow_vault_fallback,
+            )
+            .await
+        })
+        .await;
+    match res {
+        Ok(v) => Json(v),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+async fn api_rattle_verify(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+    Json(input): Json<rattle_colab::RattleVerifyRequest>,
+) -> Json<Value> {
+    match rattle_colab::verify_and_run_rattle_module(
+        &ctx.runtime.workspace_root,
+        &ctx.runtime.artifacts_dir,
+        &input,
+    )
+    .await
+    {
+        Ok(v) => Json(v),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+async fn api_rattle_lease_status(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+) -> Json<Value> {
+    Json(rattle_colab::read_colab_rattle_lease_status(
+        &ctx.runtime.workspace_root,
+    ))
+}
+
+async fn api_rattle_release_lease(
+    State(ctx): State<Arc<GatewaySharedContext>>,
+) -> Json<Value> {
+    match rattle_colab::release_colab_rattle_warm_lease(&ctx.runtime.workspace_root).await {
         Ok(v) => Json(v),
         Err(e) => Json(json!({ "ok": false, "error": e })),
     }
@@ -2740,11 +2953,6 @@ mod tests {
         let mut rt = Arc::try_unwrap(ctx.runtime).ok().unwrap();
         rt.workspace_root = real_root.clone();
         rt.vendor_bob_dir = real_root.join("vendor").join("bob");
-        rt.colab_dispatcher_py = real_root
-            .join("cartridges")
-            .join("cartridge-3d-studio")
-            .join("colab-optix-worker")
-            .join("colab_gpu_dispatcher.py");
         let mut reg = CartridgeRegistry::new();
         reg.register(Arc::new(Cartridge3dStudio::new(&rt.vendor_bob_dir)));
         reg.register(Arc::new(CartridgePcbEda));

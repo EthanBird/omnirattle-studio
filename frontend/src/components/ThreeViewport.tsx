@@ -16,6 +16,7 @@ import {
   Play,
   RotateCcw,
   ShieldCheck,
+  SkipBack,
   Sun,
   Target,
   X,
@@ -196,6 +197,12 @@ export const ThreeViewport: React.FC<ThreeViewportProps> = ({
   const clipsDurationRef = useRef<number>(3.0);
   const playbackSpeedRef = useRef<number>(playbackSpeed);
   playbackSpeedRef.current = playbackSpeed;
+  const isPlayingRef = useRef<boolean>(isPlaying);
+  isPlayingRef.current = isPlaying;
+  const frameRef = useRef<number>(frame);
+  frameRef.current = frame;
+  const totalFramesRef = useRef<number>(totalFrames);
+  totalFramesRef.current = totalFrames;
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
   const controlsRef = useRef<OrbitControls | null>(null);
 
@@ -304,6 +311,7 @@ export const ThreeViewport: React.FC<ThreeViewportProps> = ({
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
     controls.dampingFactor = 0.07;
+    controls.autoRotate = false;
     controls.target.set(0, 0.08, 0);
     controlsRef.current = controls;
 
@@ -425,7 +433,10 @@ export const ThreeViewport: React.FC<ThreeViewportProps> = ({
     const renderLoop = () => {
       animFrameId = requestAnimationFrame(renderLoop);
       const dt = clock.getDelta();
-      if (mixerRef.current) mixerRef.current.update(dt * playbackSpeedRef.current);
+      // Strictly gate AnimationMixer advancement by `isPlayingRef.current` so models stay 100% stationary when paused!
+      if (isPlayingRef.current && mixerRef.current) {
+        mixerRef.current.update(dt * playbackSpeedRef.current);
+      }
       controls.update();
       renderer.render(scene, camera);
     };
@@ -475,15 +486,19 @@ export const ThreeViewport: React.FC<ThreeViewportProps> = ({
     }
   }, [showEnvelope]);
 
-  const normalizedTime = frame / Math.max(1, totalFrames);
+  const normalizedTime = totalFrames > 1 ? frame / Math.max(1, totalFrames) : 0;
   useEffect(() => {
     if (mixerRef.current && !isPlaying) {
       mixerRef.current.setTime(normalizedTime * clipsDurationRef.current);
     }
-    if (sceneGroupRef.current && isPlaying && !mixerRef.current) {
-      sceneGroupRef.current.rotation.y = normalizedTime * Math.PI * 2;
+    if (sceneGroupRef.current && !mixerRef.current) {
+      if (totalFrames > 1 && (isPlaying || frame > 0)) {
+        sceneGroupRef.current.rotation.y = normalizedTime * Math.PI * 2;
+      } else if (frame === 0) {
+        sceneGroupRef.current.rotation.y = 0;
+      }
     }
-  }, [normalizedTime, isPlaying]);
+  }, [normalizedTime, isPlaying, frame, totalFrames]);
 
   // Load GLB Model + Tune `bob` PBR Materials (Wood Grain Shader, Porcelain Clearcoat & Gold Reflections)
   useEffect(() => {
@@ -497,6 +512,7 @@ export const ThreeViewport: React.FC<ThreeViewportProps> = ({
       resolvedGlb,
       (gltf) => {
         modelGroup.clear();
+        modelGroup.rotation.set(0, 0, 0);
         overlayGroup.clear();
 
         const root = gltf.scene;
@@ -696,6 +712,11 @@ export const ThreeViewport: React.FC<ThreeViewportProps> = ({
             mixer.clipAction(clip).play();
           }
           clipsDurationRef.current = maxDur;
+          const initNorm =
+            totalFramesRef.current > 1
+              ? frameRef.current / Math.max(1, totalFramesRef.current)
+              : 0;
+          mixer.setTime(initNorm * maxDur);
           mixerRef.current = mixer;
         } else {
           gltfClipsRef.current = [];
@@ -783,6 +804,13 @@ export const ThreeViewport: React.FC<ThreeViewportProps> = ({
       }
     }
     clipsDurationRef.current = maxDur;
+    if (!isPlayingRef.current) {
+      const curNorm =
+        totalFramesRef.current > 1
+          ? frameRef.current / Math.max(1, totalFramesRef.current)
+          : 0;
+      mixer.setTime(curNorm * maxDur);
+    }
   }, [activeClipName]);
 
   const hasAnyPipMedia = !!(
@@ -1105,20 +1133,43 @@ export const ThreeViewport: React.FC<ThreeViewportProps> = ({
         }}
       >
         <button
-          className="icon-btn"
+          className={`icon-btn ${isPlaying ? "active" : ""}`}
           style={{ height: 26, minWidth: 26, padding: 0 }}
+          disabled={totalFrames <= 1 && availableClips.length === 0}
           onClick={onTogglePlay}
-          title={isPlaying ? "暂停" : "播放动画时间轴"}
+          title={
+            totalFrames <= 1 && availableClips.length === 0
+              ? "当前为静态 3D 模型（拖拽鼠标自由观察，无需旋转动画）"
+              : isPlaying
+              ? "暂停动画 (冻结当前姿态)"
+              : "播放动画时间轴"
+          }
         >
           {isPlaying ? <Pause size={14} /> : <Play size={14} />}
         </button>
 
+        <button
+          className="icon-btn"
+          style={{ height: 26, minWidth: 24, padding: 0 }}
+          disabled={frame === 0 && !isPlaying}
+          onClick={() => onScrubFrame(0)}
+          title="停止并复位至第 0 帧静止姿态"
+        >
+          <SkipBack size={13} />
+        </button>
+
         <span
           className="mono tabular"
-          style={{ fontSize: 11, color: "var(--text-secondary)", minWidth: 82 }}
-          title={`帧率 ${fpsEffective} FPS · 时长 ${durationSec.toFixed(2)}s`}
+          style={{ fontSize: 11, color: "var(--text-secondary)", minWidth: 88 }}
+          title={
+            totalFrames <= 1 && availableClips.length === 0
+              ? "静态 3D 场景 (frames=1)"
+              : `帧率 ${fpsEffective} FPS · 时长 ${durationSec.toFixed(2)}s`
+          }
         >
-          {frame}/{totalFrames} · {((frame / Math.max(1, fpsEffective))).toFixed(1)}s
+          {totalFrames <= 1 && availableClips.length === 0
+            ? "静态 · 0.0s"
+            : `${frame}/${totalFrames} · ${(frame / Math.max(1, fpsEffective)).toFixed(1)}s`}
         </span>
 
         {availableClips.length > 1 && (

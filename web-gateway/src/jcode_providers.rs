@@ -63,6 +63,60 @@ pub static JCODE_PROVIDER_CATALOG: &[ProviderCatalogEntry] = &[
         setup_hint: "ChatGPT Plus / Pro PKCE 授权或一键导入本地 ~/.codex/auth.json",
     },
     ProviderCatalogEntry {
+        slug: "antigravity-oauth",
+        display_name: "Google Antigravity (AGY) OAuth",
+        category: "subscription_oauth",
+        auth_kind: "antigravity_oauth",
+        default_base_url: "https://daily-cloudcode-pa.googleapis.com",
+        alt_base_url: Some("https://cloudcode-pa.googleapis.com"),
+        env_key: "OMNIRATTLE_ANTIGRAVITY_CLIENT_ID",
+        jcode_env_file: "antigravity_oauth.json",
+        default_model: "gemini-4-neon-high",
+        recommended_models: &[
+            "gemini-4-neon-high",
+            "gemini-4-neon-xhigh",
+            "gemini-4-neon-medium",
+            "gemini-4-neon-low",
+            "gemini-4-carbon-high",
+            "gemini-4-carbon-medium",
+            "gemini-4-hydrogen-high",
+            "gemini-4-hydrogen-medium",
+            "gemini-3.1-pro-high",
+            "gemini-3.1-pro-low",
+            "gemini-3-flash",
+        ],
+        requires_api_key: false,
+        supports_incremental: false,
+        incremental_default: false,
+        setup_hint: "协议级直连 Google Antigravity Cloud Code (v1internal SSE)，支持实时拉取各模型剩余配额百分比与 Gemini 4 全系推理",
+    },
+    ProviderCatalogEntry {
+        slug: "google-ai-plan",
+        display_name: "Google AI Plan (OpenCode 独立额度 OAuth)",
+        category: "subscription_oauth",
+        auth_kind: "google_ai_plan_oauth",
+        default_base_url: "https://generativelanguage.googleapis.com/v1beta",
+        alt_base_url: None,
+        env_key: "OMNIRATTLE_GOOGLE_AI_PLAN_CLIENT_ID",
+        jcode_env_file: "google-ai-plan.json",
+        default_model: "gemini-helium",
+        recommended_models: &[
+            "gemini-helium",
+            "gemini-4-neon",
+            "gemini-4-neon-high",
+            "gemini-4-carbon",
+            "gemini-4-carbon-high",
+            "gemini-4-hydrogen",
+            "gemini-4-hydrogen-high",
+            "gemini-3.5-flash-lite",
+            "gemini-flash-lite-latest",
+        ],
+        requires_api_key: false,
+        supports_incremental: false,
+        incremental_default: false,
+        setup_hint: "协议级 RFC 9449 DPoP + Google Interactions Per-User Quota 直连，使用 OpenCode 等第三方工具专属独立月度额度（不扣减 AGY 配额）",
+    },
+    ProviderCatalogEntry {
         slug: "opencode-go",
         display_name: "OpenCode Go",
         category: "coding_subscription",
@@ -360,6 +414,20 @@ pub async fn fetch_live_provider_models(
     .build()
     .map_err(|e| format!("HTTP client init failed: {e}"))?;
 
+    if crate::google_oauth_protocols::is_google_oauth_provider_slug(provider_slug)
+        || auth_kind == "antigravity_oauth"
+        || auth_kind == "google_ai_plan_oauth"
+    {
+        return crate::google_oauth_protocols::fetch_google_oauth_provider_models(
+            None,
+            provider_slug,
+            clean_base,
+            secret,
+            account_id,
+        )
+        .await;
+    }
+
     let is_codex_oauth = auth_kind == "codex_oauth"
         || auth_kind == "oauth2_pkce"
         || provider_slug == "chatgpt-oauth"
@@ -566,6 +634,10 @@ pub struct ProviderTransportOptions {
     pub wire_protocol: String, // "auto" | "responses" | "chat_completions"
     #[serde(default = "default_true")]
     pub session_cache_affinity: bool,
+    #[serde(default)]
+    pub modality_tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub model_modality_overrides: BTreeMap<String, Vec<String>>,
 }
 
 fn default_true() -> bool {
@@ -581,6 +653,8 @@ impl Default for ProviderTransportOptions {
             incremental_mode: true,
             wire_protocol: "auto".into(),
             session_cache_affinity: true,
+            modality_tags: None,
+            model_modality_overrides: BTreeMap::new(),
         }
     }
 }
@@ -599,6 +673,8 @@ impl ProviderTransportOptions {
             incremental_mode: inc_default,
             wire_protocol: "auto".into(),
             session_cache_affinity: true,
+            modality_tags: None,
+            model_modality_overrides: BTreeMap::new(),
         }
     }
 }
@@ -669,19 +745,49 @@ static INCREMENTAL_CURSORS: LazyLock<Mutex<HashMap<String, IncrementalSessionCur
 static TRANSPORT_TELEMETRY: LazyLock<Mutex<IncrementalTransportTelemetry>> =
     LazyLock::new(|| Mutex::new(IncrementalTransportTelemetry::default()));
 
-/// Shared pooled SSE HTTP client with TCP keepalive and NO rigid 180s total-body kill timer
-/// (idle read liveness is enforced per SSE chunk in `drive_sse_byte_stream` instead!).
+/// Shared pooled SSE HTTP client with short 15s idle expiry (so sockets left idle across 15-35s
+/// `web_search` / `bob` / `colab` tool runs are never reused in a half-closed NAT/Cloudflare state!).
 static SSE_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     crate::web_intel::apply_resilient_proxy_policy(
         reqwest::Client::builder()
-            .user_agent("omnirattle-jcode-runtime/0.4")
+            .user_agent("omnirattle-jcode-runtime/0.5")
             .connect_timeout(Duration::from_secs(20))
-            .tcp_keepalive(Duration::from_secs(25))
-            .pool_idle_timeout(Duration::from_secs(90)),
+            .tcp_nodelay(true)
+            .tcp_keepalive(Duration::from_secs(15))
+            .pool_max_idle_per_host(1)
+            .pool_idle_timeout(Duration::from_secs(15)),
     )
     .build()
     .expect("Failed building shared SSE HTTP client")
 });
+
+/// Zero-pool fresh HTTP client used automatically on mid-stream retry (`Connection: close`),
+/// guaranteeing a brand-new TLS socket free of any poisoned keep-alive or Cloudflare Worker framing state.
+static SSE_FRESH_NO_POOL_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    crate::web_intel::apply_resilient_proxy_policy(
+        reqwest::Client::builder()
+            .user_agent("omnirattle-jcode-runtime/0.5-recovery")
+            .connect_timeout(Duration::from_secs(20))
+            .tcp_nodelay(true)
+            .tcp_keepalive(Duration::from_secs(15))
+            .pool_max_idle_per_host(0),
+    )
+    .build()
+    .expect("Failed building fresh recovery SSE HTTP client")
+});
+
+pub fn format_transport_error_chain(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut cur = err.source();
+    while let Some(src) = cur {
+        let s = src.to_string();
+        if !s.is_empty() && !parts.iter().any(|p| p.contains(&s)) {
+            parts.push(s);
+        }
+        cur = src.source();
+    }
+    parts.join(" -> ")
+}
 
 pub fn snapshot_transport_telemetry() -> IncrementalTransportTelemetry {
     TRANSPORT_TELEMETRY.lock().unwrap().clone()
@@ -1019,6 +1125,34 @@ impl JcodeCompatibleTextProvider {
                                     }
                                 }
                             }
+                            ContentPart::Attachment(att) if att.media_type.starts_with("audio/") => {
+                                if is_text_only_deepseek {
+                                    plain.push_str("\n[Note: Audio attachment omitted for text-only model; evaluate using deterministic ffprobe/loudness telemetry.]");
+                                } else {
+                                    let b64_opt = match &att.source {
+                                        AttachmentSource::Base64 { data } => Some(data.clone()),
+                                        AttachmentSource::Path { path } => {
+                                            std::fs::read(path).ok().map(|b| STANDARD.encode(b))
+                                        }
+                                        _ => None,
+                                    };
+                                    if let Some(b64) = b64_opt {
+                                        has_image = true;
+                                        let fmt = if att.media_type.contains("mp3") || att.media_type.contains("mpeg") {
+                                            "mp3"
+                                        } else {
+                                            "wav"
+                                        };
+                                        parts.push(json!({
+                                            "type": "input_audio",
+                                            "input_audio": {
+                                                "data": b64,
+                                                "format": fmt,
+                                            }
+                                        }));
+                                    }
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -1090,7 +1224,12 @@ impl JcodeCompatibleTextProvider {
         out
     }
 
-    async fn stream_responses_protocol(&self, request: &StepRequest) -> laravel::Result<StepStream> {
+    async fn open_responses_attempt(
+        &self,
+        request: &StepRequest,
+        force_fresh_connection: bool,
+        allow_incremental_delta: bool,
+    ) -> laravel::Result<(RawSseByteStream, ResponsesWireAccumulator)> {
         let base = self.normalized_base_url();
         let url = if base.ends_with("/responses") {
             base.clone()
@@ -1105,76 +1244,95 @@ impl JcodeCompatibleTextProvider {
         let session_key =
             derive_session_affinity_key(&self.auth.provider_slug, instructions, full_items.first());
 
-        let build_envelope = |items: Vec<Value>, prev_resp_id: Option<&str>, store_flag: bool| -> Value {
-            let mut body = Map::new();
-            body.insert("model".into(), json!(request.model));
-            body.insert("input".into(), Value::Array(items));
-            body.insert("stream".into(), json!(true));
-            if store_flag {
-                body.insert("store".into(), json!(true));
-            }
-            if let Some(pid) = prev_resp_id {
-                body.insert("previous_response_id".into(), json!(pid));
-            } else if !instructions.is_empty() {
-                body.insert("instructions".into(), json!(instructions));
-            }
-            if self.options.session_cache_affinity {
-                body.insert("prompt_cache_key".into(), json!(session_key));
-            }
-            let effort = match request.reasoning {
-                ReasoningEffort::Low => Some("low"),
-                ReasoningEffort::Medium => Some("medium"),
-                ReasoningEffort::High => Some("high"),
-                _ => None,
-            };
-            if let Some(eff) = effort {
-                body.insert("reasoning".into(), json!({ "effort": eff }));
-            }
-            if let Some(max_tok) = request.max_tokens {
-                body.insert("max_output_tokens".into(), json!(max_tok));
-            }
-            if !request.tools.is_empty() {
-                body.insert(
-                    "tools".into(),
-                    Value::Array(Self::encode_tool_definitions_responses(&request.tools)),
-                );
-            }
-            if let Some(choice) = &request.tool_choice {
-                let encoded = match choice {
-                    ToolChoice::Auto => json!("auto"),
-                    ToolChoice::None => json!("none"),
-                    ToolChoice::Required => json!("required"),
-                    ToolChoice::Tool(name) => json!({ "type": "function", "name": name }),
-                };
-                body.insert("tool_choice".into(), encoded);
-            }
-            if let ResponseFormat::JsonSchema {
-                name,
-                schema,
-                strict,
-                ..
-            } = &request.response_format
-            {
-                body.insert(
-                    "text".into(),
-                    json!({
-                        "format": {
-                            "type": "json_schema",
-                            "name": name,
-                            "schema": schema,
-                            "strict": strict,
-                        }
-                    }),
-                );
-            }
-            Value::Object(body)
-        };
+        let supports_server_response_store = !url.contains("opencode.ai")
+            && !self.auth.provider_slug.eq_ignore_ascii_case("opencode-go")
+            && !self.auth.provider_slug.eq_ignore_ascii_case("opencode");
 
-        let full_body = build_envelope(full_items.clone(), None, self.options.incremental_mode);
+        let build_envelope =
+            |items: Vec<Value>, prev_resp_id: Option<&str>, store_flag: bool| -> Value {
+                let mut body = Map::new();
+                body.insert("model".into(), json!(request.model));
+                body.insert("input".into(), Value::Array(items));
+                body.insert("stream".into(), json!(true));
+                if store_flag && supports_server_response_store {
+                    body.insert("store".into(), json!(true));
+                } else if !supports_server_response_store {
+                    body.insert("store".into(), json!(false));
+                }
+                if let Some(pid) = prev_resp_id {
+                    body.insert("previous_response_id".into(), json!(pid));
+                } else if !instructions.is_empty() {
+                    body.insert("instructions".into(), json!(instructions));
+                }
+                if self.options.session_cache_affinity {
+                    body.insert("prompt_cache_key".into(), json!(session_key));
+                }
+                let effort = match request.reasoning {
+                    ReasoningEffort::Low => Some("low"),
+                    ReasoningEffort::Medium => Some("medium"),
+                    ReasoningEffort::High => Some("high"),
+                    _ => None,
+                };
+                if let Some(eff) = effort {
+                    body.insert("reasoning".into(), json!({ "effort": eff }));
+                }
+                if let Some(max_tok) = request.max_tokens {
+                    body.insert("max_output_tokens".into(), json!(max_tok));
+                }
+                if !request.tools.is_empty() {
+                    body.insert(
+                        "tools".into(),
+                        Value::Array(Self::encode_tool_definitions_responses(&request.tools)),
+                    );
+                }
+                if let Some(choice) = &request.tool_choice {
+                    let encoded = match choice {
+                        ToolChoice::Auto => json!("auto"),
+                        ToolChoice::None => json!("none"),
+                        ToolChoice::Required => json!("required"),
+                        ToolChoice::Tool(name) => json!({ "type": "function", "name": name }),
+                    };
+                    body.insert("tool_choice".into(), encoded);
+                }
+                if let ResponseFormat::JsonSchema {
+                    name,
+                    schema,
+                    strict,
+                    ..
+                } = &request.response_format
+                {
+                    body.insert(
+                        "text".into(),
+                        json!({
+                            "format": {
+                                "type": "json_schema",
+                                "name": name,
+                                "schema": schema,
+                                "strict": strict,
+                            }
+                        }),
+                    );
+                }
+                Value::Object(body)
+            };
+
+        let full_body = build_envelope(
+            full_items.clone(),
+            None,
+            self.options.incremental_mode && supports_server_response_store,
+        );
         let full_bytes_len = serde_json::to_vec(&full_body).map(|v| v.len()).unwrap_or(0);
 
+        if !allow_incremental_delta {
+            let mut guard = INCREMENTAL_CURSORS.lock().unwrap();
+            guard.remove(&session_key);
+        }
+
         // Check if we have a valid incremental prefix match (`previous_response_id` delta continuation)!
-        let delta_candidate: Option<(Value, usize)> = if self.options.incremental_mode {
+        let delta_candidate: Option<(Value, usize)> = if allow_incremental_delta
+            && self.options.incremental_mode
+            && supports_server_response_store
+        {
             let guard = INCREMENTAL_CURSORS.lock().unwrap();
             if let Some(cur) = guard.get(&session_key) {
                 let fresh_enough = cur.updated_at.elapsed() < Duration::from_secs(900);
@@ -1199,7 +1357,11 @@ impl JcodeCompatibleTextProvider {
             None
         };
 
-        let client = &*SSE_HTTP_CLIENT;
+        let client: &reqwest::Client = if force_fresh_connection {
+            &SSE_FRESH_NO_POOL_CLIENT
+        } else {
+            &SSE_HTTP_CLIENT
+        };
 
         let send_with_retry = |payload: Value, is_delta: bool| {
             let url_c = url.clone();
@@ -1213,12 +1375,20 @@ impl JcodeCompatibleTextProvider {
                     if attempt > 0 {
                         tokio::time::sleep(Duration::from_millis(250 * attempt)).await;
                     }
-                    let mut rb = client
+                    let req_client: &reqwest::Client = if force_fresh_connection || attempt > 0 {
+                        &SSE_FRESH_NO_POOL_CLIENT
+                    } else {
+                        client
+                    };
+                    let mut rb = req_client
                         .post(&url_c)
                         .header("Accept", "text/event-stream")
                         .header("Accept-Encoding", "identity")
                         .header("Cache-Control", "no-cache")
                         .header("Content-Type", "application/json");
+                    if force_fresh_connection || attempt > 0 {
+                        rb = rb.header("Connection", "close");
+                    }
                     if !secret_c.is_empty() {
                         rb = rb.bearer_auth(&secret_c);
                     }
@@ -1242,29 +1412,38 @@ impl JcodeCompatibleTextProvider {
         };
 
         let t0 = Instant::now();
-        let (resp, used_delta, sent_bytes_len) = if let Some((ref d_body, d_len)) = delta_candidate {
-            let r = send_with_retry(d_body.clone(), true)
-                .await
-                .map_err(|e| laravel::Error::msg(format!("Incremental Responses HTTP error: {e}")))?;
-            if r.status().is_success() {
-                (r, true, d_len)
-            } else {
-                // Transparent zero-loss fallback to full anchor request if `previous_response_id` expired!
-                {
-                    let mut guard = INCREMENTAL_CURSORS.lock().unwrap();
-                    guard.remove(&session_key);
+        let (resp, used_delta, sent_bytes_len) =
+            if let Some((ref d_body, d_len)) = delta_candidate {
+                let r = send_with_retry(d_body.clone(), true).await.map_err(|e| {
+                    laravel::Error::msg(format!(
+                        "Incremental Responses HTTP error: {}",
+                        format_transport_error_chain(&e)
+                    ))
+                })?;
+                if r.status().is_success() {
+                    (r, true, d_len)
+                } else {
+                    {
+                        let mut guard = INCREMENTAL_CURSORS.lock().unwrap();
+                        guard.remove(&session_key);
+                    }
+                    let r_full = send_with_retry(full_body.clone(), false).await.map_err(|e| {
+                        laravel::Error::msg(format!(
+                            "Fallback Responses HTTP error: {}",
+                            format_transport_error_chain(&e)
+                        ))
+                    })?;
+                    (r_full, false, full_bytes_len)
                 }
-                let r_full = send_with_retry(full_body.clone(), false)
-                    .await
-                    .map_err(|e| laravel::Error::msg(format!("Fallback Responses HTTP error: {e}")))?;
+            } else {
+                let r_full = send_with_retry(full_body.clone(), false).await.map_err(|e| {
+                    laravel::Error::msg(format!(
+                        "Responses HTTP error: {}",
+                        format_transport_error_chain(&e)
+                    ))
+                })?;
                 (r_full, false, full_bytes_len)
-            }
-        } else {
-            let r_full = send_with_retry(full_body.clone(), false)
-                .await
-                .map_err(|e| laravel::Error::msg(format!("Responses HTTP error: {e}")))?;
-            (r_full, false, full_bytes_len)
-        };
+            };
 
         if !resp.status().is_success() {
             let status = resp.status();
@@ -1276,7 +1455,10 @@ impl JcodeCompatibleTextProvider {
             )));
         }
 
-        let byte_stream = resp.bytes_stream();
+        let byte_stream: RawSseByteStream = Box::new(resp.bytes_stream().map(|r| {
+            r.map(|b| b.to_vec())
+                .map_err(|e| format_transport_error_chain(&e))
+        }));
         let acc = ResponsesWireAccumulator::new(
             self.auth.provider_slug.clone(),
             request.model.clone(),
@@ -1290,14 +1472,33 @@ impl JcodeCompatibleTextProvider {
             t0,
             self.event_bus.clone(),
         );
-
-        Ok(Box::pin(drive_sse_byte_stream(byte_stream, acc)))
+        Ok((byte_stream, acc))
     }
 
-    async fn stream_chat_completions_protocol(
+    async fn stream_responses_protocol(&self, request: &StepRequest) -> laravel::Result<StepStream> {
+        let (initial_stream, initial_acc) =
+            self.open_responses_attempt(request, false, true).await?;
+        let provider_cl = self.clone();
+        let req_cl = request.clone();
+        Ok(Box::pin(drive_resilient_sse_stream(
+            initial_stream,
+            initial_acc,
+            move |prior_opt, _attempt| {
+                let p = provider_cl.clone();
+                let retry_req = match prior_opt {
+                    Some(pt) => build_prefix_continuation_request(&req_cl, &pt),
+                    None => req_cl.clone(),
+                };
+                async move { p.open_responses_attempt(&retry_req, true, false).await }
+            },
+        )))
+    }
+
+    async fn open_chat_completions_attempt(
         &self,
         request: &StepRequest,
-    ) -> laravel::Result<StepStream> {
+        force_fresh_connection: bool,
+    ) -> laravel::Result<(RawSseByteStream, ChatCompletionsWireAccumulator)> {
         let base = self.normalized_base_url();
         let url = if base.ends_with("/chat/completions") {
             base.clone()
@@ -1370,8 +1571,6 @@ impl JcodeCompatibleTextProvider {
         let payload = Value::Object(body);
         let sent_len = serde_json::to_vec(&payload).map(|v| v.len()).unwrap_or(0);
 
-        let client = &*SSE_HTTP_CLIENT;
-
         let t0 = Instant::now();
         let mut last_send_err = None;
         let mut resp_opt = None;
@@ -1379,12 +1578,20 @@ impl JcodeCompatibleTextProvider {
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_millis(250 * attempt)).await;
             }
+            let client: &reqwest::Client = if force_fresh_connection || attempt > 0 {
+                &SSE_FRESH_NO_POOL_CLIENT
+            } else {
+                &SSE_HTTP_CLIENT
+            };
             let mut rb = client
                 .post(&url)
                 .header("Accept", "text/event-stream")
                 .header("Accept-Encoding", "identity")
                 .header("Cache-Control", "no-cache")
                 .header("Content-Type", "application/json");
+            if force_fresh_connection || attempt > 0 {
+                rb = rb.header("Connection", "close");
+            }
             if !self.auth.access_secret.trim().is_empty() {
                 rb = rb.bearer_auth(self.auth.access_secret.trim());
             }
@@ -1417,7 +1624,10 @@ impl JcodeCompatibleTextProvider {
                 return Err(laravel::Error::msg(format!(
                     "{} HTTP error: {}",
                     self.auth.display_name,
-                    last_send_err.map(|e| e.to_string()).unwrap_or_default()
+                    last_send_err
+                        .as_ref()
+                        .map(|e| format_transport_error_chain(e))
+                        .unwrap_or_default()
                 )));
             }
         };
@@ -1432,7 +1642,10 @@ impl JcodeCompatibleTextProvider {
             )));
         }
 
-        let byte_stream = resp.bytes_stream();
+        let byte_stream: RawSseByteStream = Box::new(resp.bytes_stream().map(|r| {
+            r.map(|b| b.to_vec())
+                .map_err(|e| format_transport_error_chain(&e))
+        }));
         let acc = ChatCompletionsWireAccumulator::new(
             self.auth.provider_slug.clone(),
             request.model.clone(),
@@ -1441,7 +1654,29 @@ impl JcodeCompatibleTextProvider {
             t0,
             self.event_bus.clone(),
         );
-        Ok(Box::pin(drive_sse_byte_stream(byte_stream, acc)))
+        Ok((byte_stream, acc))
+    }
+
+    async fn stream_chat_completions_protocol(
+        &self,
+        request: &StepRequest,
+    ) -> laravel::Result<StepStream> {
+        let (initial_stream, initial_acc) =
+            self.open_chat_completions_attempt(request, false).await?;
+        let provider_cl = self.clone();
+        let req_cl = request.clone();
+        Ok(Box::pin(drive_resilient_sse_stream(
+            initial_stream,
+            initial_acc,
+            move |prior_opt, _attempt| {
+                let p = provider_cl.clone();
+                let retry_req = match prior_opt {
+                    Some(pt) => build_prefix_continuation_request(&req_cl, &pt),
+                    None => req_cl.clone(),
+                };
+                async move { p.open_chat_completions_attempt(&retry_req, true).await }
+            },
+        )))
     }
 }
 
@@ -1457,55 +1692,153 @@ impl TextProvider for JcodeCompatibleTextProvider {
     }
 }
 
+pub type RawSseByteStream =
+    Box<dyn futures_util::Stream<Item = Result<Vec<u8>, String>> + Send + Unpin + 'static>;
+
+const MAX_MIDSTREAM_RECOVERIES: usize = 3;
+
 trait WireSseParser: Send + 'static {
     fn is_finished(&self) -> bool;
-    fn has_salvageable_output(&self) -> bool;
+    /// True when the response already reached a clean logical boundary (`finish_reason` or complete valid JSON tool calls)
+    /// so an HTTP chunked-trailer EOF error (`error decoding response body`) can finalize immediately with 0 retries!
+    fn can_salvage_at_eof_error(&self) -> bool;
+    /// Last-resort salvage when all mid-stream retries are exhausted and non-empty visible text was already generated.
+    fn can_salvage_partial_text_last_resort(&self) -> bool;
+    fn emitted_visible_text(&self) -> &str;
+    fn accumulated_reasoning(&self) -> &str;
+    fn has_emitted_tool_calls(&self) -> bool;
+    fn is_reasoning_open(&self) -> bool;
+    fn is_text_started(&self) -> bool;
+    fn adopt_prior_state(
+        &mut self,
+        prior_text: String,
+        prior_reasoning: String,
+        prior_reasoning_open: bool,
+        prior_text_started: bool,
+    );
     fn process_data_frame(&mut self, data: &str, out: &mut Vec<laravel::Result<StepEvent>>);
     fn finalize_on_eof(&mut self, out: &mut Vec<laravel::Result<StepEvent>>);
 }
 
-fn drive_sse_byte_stream<S, B, P>(
-    byte_stream: S,
-    parser: P,
+/// Computes how many leading bytes of `incoming` duplicate the suffix (or full prefix) of `prior_text`
+/// so seamless mid-sentence continuation never stutters or repeats words!
+pub(crate) fn compute_prefix_overlap_bytes(prior_text: &str, incoming: &str) -> usize {
+    if prior_text.is_empty() || incoming.is_empty() {
+        return 0;
+    }
+    if incoming.starts_with(prior_text) {
+        return prior_text.len();
+    }
+    let max_window = prior_text.len().min(incoming.len()).min(120);
+    for len in (4..=max_window).rev() {
+        let prior_start = prior_text.len() - len;
+        if prior_text.is_char_boundary(prior_start)
+            && incoming.is_char_boundary(len)
+            && prior_text[prior_start..] == incoming[..len]
+        {
+            return len;
+        }
+    }
+    0
+}
+
+fn build_prefix_continuation_request(base: &StepRequest, prior_text: &str) -> StepRequest {
+    let mut req = base.clone();
+    req.messages.push(Message::assistant(prior_text.to_string()));
+    req.messages.push(Message::user(
+        "[Transport continuation notice: the previous SSE stream was interrupted mid-sentence right after your partial assistant reply above. Continue seamlessly from the EXACT next character/word without repeating any part of the text above.]".to_string(),
+    ));
+    req
+}
+
+fn drain_residual_sse_buffer<P: WireSseParser>(
+    raw_buf: &mut Vec<u8>,
+    state: &mut P,
+    out_queue: &mut Vec<laravel::Result<StepEvent>>,
+) {
+    if raw_buf.is_empty() {
+        return;
+    }
+    let tail = String::from_utf8_lossy(raw_buf).into_owned();
+    raw_buf.clear();
+    for line in tail.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if let Some(d) = trimmed.strip_prefix("data:") {
+            let d = d.trim();
+            if d.is_empty() {
+                continue;
+            }
+            if d == "[DONE]" {
+                if !state.is_finished() {
+                    state.finalize_on_eof(out_queue);
+                }
+                return;
+            }
+            state.process_data_frame(d, out_queue);
+            if state.is_finished() {
+                return;
+            }
+        }
+    }
+}
+
+fn drive_resilient_sse_stream<P, F, Fut>(
+    initial_stream: RawSseByteStream,
+    initial_parser: P,
+    reopen_fn: F,
 ) -> impl futures_util::Stream<Item = laravel::Result<StepEvent>> + Send
 where
-    S: futures_util::Stream<Item = Result<B, reqwest::Error>> + Send + Unpin + 'static,
-    B: AsRef<[u8]> + Send + 'static,
     P: WireSseParser,
+    F: Fn(Option<String>, usize) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = laravel::Result<(RawSseByteStream, P)>> + Send + 'static,
 {
+    let reopen_fn = Arc::new(reopen_fn);
     futures_util::stream::unfold(
         (
-            byte_stream,
+            initial_stream,
             Vec::<u8>::new(),
-            parser,
+            initial_parser,
             Vec::<laravel::Result<StepEvent>>::new(),
             false,
+            0usize,
+            reopen_fn,
         ),
-        |(mut bytes_in, mut raw_buf, mut state, mut out_queue, mut done)| async move {
+        |(
+            mut bytes_in,
+            mut raw_buf,
+            mut state,
+            mut out_queue,
+            mut done,
+            mut recovery_count,
+            reopen_fn,
+        )| async move {
             loop {
                 if !out_queue.is_empty() {
                     return Some((
                         out_queue.remove(0),
-                        (bytes_in, raw_buf, state, out_queue, done),
+                        (
+                            bytes_in,
+                            raw_buf,
+                            state,
+                            out_queue,
+                            done,
+                            recovery_count,
+                            reopen_fn,
+                        ),
                     ));
                 }
                 if done {
                     return None;
                 }
-                // Per-chunk 120s idle read timeout (never kills active long-reasoning streams!)
+
+                // Per-chunk 95s idle read timeout (recovers stalled streams automatically!)
                 let next_chunk =
-                    tokio::time::timeout(Duration::from_secs(120), bytes_in.next()).await;
-                match next_chunk {
-                    Err(_) => {
-                        return Some((
-                            Err(laravel::Error::msg(
-                                "SSE stream idle timeout (no token received for 120s)".to_string(),
-                            )),
-                            (bytes_in, raw_buf, state, out_queue, true),
-                        ));
-                    }
+                    tokio::time::timeout(Duration::from_secs(95), bytes_in.next()).await;
+                let stream_err_opt: Option<String> = match next_chunk {
+                    Err(_) => Some("SSE stream idle timeout (no token received for 95s)".into()),
+                    Ok(Some(Err(e))) => Some(e),
                     Ok(Some(Ok(chunk))) => {
-                        raw_buf.extend_from_slice(chunk.as_ref());
+                        raw_buf.extend_from_slice(&chunk);
                         // Byte-safe SSE frame splitting (never corrupts multi-byte UTF-8 CJK characters split across TCP packets!)
                         while let Some((pos, sep_len)) = [
                             raw_buf
@@ -1525,14 +1858,13 @@ where
                             raw_buf.drain(..pos + sep_len);
                             let data = frame_txt
                                 .lines()
-                                .filter_map(|line| line.strip_prefix("data:"))
+                                .filter_map(|line| line.trim_end_matches('\r').strip_prefix("data:"))
                                 .map(str::trim_start)
                                 .collect::<Vec<_>>()
                                 .join("\n");
                             if data.is_empty() {
                                 continue;
                             }
-                            // Stop reading immediately on `[DONE]` so post-DONE proxy/gzip EOF quirks never drop completed turns!
                             if data.trim() == "[DONE]" {
                                 if !state.is_finished() {
                                     state.finalize_on_eof(&mut out_queue);
@@ -1546,43 +1878,100 @@ where
                                 break;
                             }
                         }
-                    }
-                    Ok(Some(Err(e))) => {
-                        // Salvage already-complete tool calls / text if an upstream proxy abruptly closes TCP at stream tail
-                        if state.has_salvageable_output() && !state.is_finished() {
-                            state.finalize_on_eof(&mut out_queue);
-                            done = true;
-                            continue;
-                        }
-                        return Some((
-                            Err(laravel::Error::msg(format!("SSE transport read error: {e}"))),
-                            (bytes_in, raw_buf, state, out_queue, true),
-                        ));
+                        None
                     }
                     Ok(None) => {
-                        if !raw_buf.is_empty() {
-                            let tail = String::from_utf8_lossy(&raw_buf).into_owned();
-                            raw_buf.clear();
-                            for line in tail.lines() {
-                                if let Some(d) = line.strip_prefix("data:") {
-                                    let d = d.trim();
-                                    if !d.is_empty() && d != "[DONE]" {
-                                        state.process_data_frame(d, &mut out_queue);
-                                    }
-                                }
-                            }
-                        }
+                        drain_residual_sse_buffer(&mut raw_buf, &mut state, &mut out_queue);
                         if !state.is_finished() {
                             state.finalize_on_eof(&mut out_queue);
                         }
-                        if !out_queue.is_empty() {
-                            return Some((
-                                out_queue.remove(0),
-                                (bytes_in, raw_buf, state, out_queue, true),
-                            ));
-                        }
-                        return None;
+                        done = true;
+                        continue;
                     }
+                };
+
+                if let Some(mut last_err_msg) = stream_err_opt {
+                    // 1. Always drain any residual `data:` frames already buffered before the chunked/TCP drop!
+                    drain_residual_sse_buffer(&mut raw_buf, &mut state, &mut out_queue);
+                    if state.is_finished() {
+                        done = true;
+                        continue;
+                    }
+                    // 2. If `finish_reason` already arrived or all tool calls have complete JSON, finalize cleanly with 0 retries!
+                    if state.can_salvage_at_eof_error() {
+                        state.finalize_on_eof(&mut out_queue);
+                        done = true;
+                        continue;
+                    }
+
+                    // 3. Self-Healing Mid-Stream Retry / Seamless Prefix-Continuation on a fresh no-pool HTTP socket!
+                    if !state.has_emitted_tool_calls() {
+                        let prior_text = state.emitted_visible_text().to_string();
+                        let prior_reasoning = state.accumulated_reasoning().to_string();
+                        let prior_reasoning_open = state.is_reasoning_open();
+                        let prior_text_started = state.is_text_started();
+
+                        let mut recovered = false;
+                        while recovery_count < MAX_MIDSTREAM_RECOVERIES {
+                            recovery_count += 1;
+                            let backoff_ms = 350u64 * (1u64 << (recovery_count - 1));
+                            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+
+                            let prior_opt = (!prior_text.is_empty()).then(|| prior_text.clone());
+
+                            match reopen_fn(prior_opt, recovery_count).await {
+                                Ok((new_stream, mut new_acc)) => {
+                                    if prior_text.is_empty() && prior_reasoning_open {
+                                        out_queue.push(Ok(StepEvent::ReasoningDelta {
+                                            id: "rsn_0".into(),
+                                            delta: format!(
+                                                "\n[检测到流式传输波动，已切换独立长连接自动续传 #{recovery_count}…]\n"
+                                            ),
+                                        }));
+                                    }
+                                    new_acc.adopt_prior_state(
+                                        prior_text,
+                                        prior_reasoning,
+                                        prior_reasoning_open,
+                                        prior_text_started,
+                                    );
+                                    bytes_in = new_stream;
+                                    raw_buf.clear();
+                                    state = new_acc;
+                                    recovered = true;
+                                    break;
+                                }
+                                Err(open_err) => {
+                                    last_err_msg = open_err.to_string();
+                                }
+                            }
+                        }
+                        if recovered {
+                            continue;
+                        }
+                    }
+
+                    // 4. Last-resort salvage if retries exhausted after visible text was already generated
+                    if state.can_salvage_partial_text_last_resort() && !state.is_finished() {
+                        state.finalize_on_eof(&mut out_queue);
+                        done = true;
+                        continue;
+                    }
+
+                    return Some((
+                        Err(laravel::Error::msg(format!(
+                            "SSE transport read error (after {recovery_count} auto-retries): {last_err_msg}"
+                        ))),
+                        (
+                            bytes_in,
+                            raw_buf,
+                            state,
+                            out_queue,
+                            true,
+                            recovery_count,
+                            reopen_fn,
+                        ),
+                    ));
                 }
             }
         },
@@ -1613,10 +2002,13 @@ struct ResponsesWireAccumulator {
     finished: bool,
     thinking_open: bool,
     response_id: Option<String>,
+    prior_prefix_for_dedup: Option<String>,
+    dedup_probe_buf: String,
     text: String,
     reasoning: String,
     calls: BTreeMap<String, PendingCallBuf>,
-    emitted_tools: Vec<ToolCall>,
+    ready_tools: Vec<ToolCall>,
+    emitted_tools_count: usize,
     usage: Usage,
 }
 
@@ -1652,10 +2044,13 @@ impl ResponsesWireAccumulator {
             finished: false,
             thinking_open: false,
             response_id: None,
+            prior_prefix_for_dedup: None,
+            dedup_probe_buf: String::new(),
             text: String::new(),
             reasoning: String::new(),
             calls: BTreeMap::new(),
-            emitted_tools: Vec::new(),
+            ready_tools: Vec::new(),
+            emitted_tools_count: 0,
             usage: Usage::default(),
         }
     }
@@ -1666,7 +2061,46 @@ impl ResponsesWireAccumulator {
         }
     }
 
-    fn flush_call(&mut self, key: &str, out: &mut Vec<laravel::Result<StepEvent>>) {
+    fn emit_deduped_text(&mut self, delta: &str, force_flush: bool, out: &mut Vec<laravel::Result<StepEvent>>) {
+        if let Some(prior) = self.prior_prefix_for_dedup.clone() {
+            self.dedup_probe_buf.push_str(delta);
+            if !force_flush && self.dedup_probe_buf.len() < 64 && prior.starts_with(&self.dedup_probe_buf) {
+                return;
+            }
+            let overlap = compute_prefix_overlap_bytes(&prior, &self.dedup_probe_buf);
+            let remainder = self.dedup_probe_buf[overlap..].to_string();
+            self.dedup_probe_buf.clear();
+            self.prior_prefix_for_dedup = None;
+            if remainder.is_empty() {
+                return;
+            }
+            self.push_raw_text(&remainder, out);
+        } else if !delta.is_empty() {
+            self.push_raw_text(delta, out);
+        }
+    }
+
+    fn push_raw_text(&mut self, delta: &str, out: &mut Vec<laravel::Result<StepEvent>>) {
+        if self.thinking_open {
+            self.thinking_open = false;
+            out.push(Ok(StepEvent::ReasoningEnd {
+                id: "rsn_0".into(),
+            }));
+        }
+        if !self.started {
+            self.started = true;
+            out.push(Ok(StepEvent::TextStart {
+                id: "txt_0".into(),
+            }));
+        }
+        self.text.push_str(delta);
+        out.push(Ok(StepEvent::TextDelta {
+            id: "txt_0".into(),
+            delta: delta.to_string(),
+        }));
+    }
+
+    fn stage_completed_call(&mut self, key: &str) {
         if let Some(c) = self.calls.remove(key) {
             if c.name.is_empty() {
                 return;
@@ -1677,14 +2111,12 @@ impl ResponsesWireAccumulator {
                 c.call_id
             };
             let args = serde_json::from_str::<Value>(&c.args).unwrap_or_else(|_| json!({}));
-            let tc = ToolCall {
+            self.ready_tools.push(ToolCall {
                 id: cid.clone(),
                 name: c.name,
                 arguments: args,
                 result_id: Some(cid),
-            };
-            self.emitted_tools.push(tc.clone());
-            out.push(Ok(StepEvent::ToolCall(tc)));
+            });
         }
     }
 }
@@ -1694,8 +2126,53 @@ impl WireSseParser for ResponsesWireAccumulator {
         self.finished
     }
 
-    fn has_salvageable_output(&self) -> bool {
-        !self.emitted_tools.is_empty() || (!self.text.trim().is_empty() && self.calls.is_empty())
+    fn can_salvage_at_eof_error(&self) -> bool {
+        let pending_all_valid = !self.calls.is_empty()
+            && self
+                .calls
+                .values()
+                .all(|c| !c.name.is_empty() && serde_json::from_str::<Value>(&c.args).is_ok());
+        (!self.ready_tools.is_empty() && self.calls.is_empty()) || pending_all_valid
+    }
+
+    fn can_salvage_partial_text_last_resort(&self) -> bool {
+        !self.text.trim().is_empty() && self.calls.is_empty() && self.ready_tools.is_empty()
+    }
+
+    fn emitted_visible_text(&self) -> &str {
+        &self.text
+    }
+
+    fn accumulated_reasoning(&self) -> &str {
+        &self.reasoning
+    }
+
+    fn has_emitted_tool_calls(&self) -> bool {
+        self.emitted_tools_count > 0
+    }
+
+    fn is_reasoning_open(&self) -> bool {
+        self.thinking_open
+    }
+
+    fn is_text_started(&self) -> bool {
+        self.started
+    }
+
+    fn adopt_prior_state(
+        &mut self,
+        prior_text: String,
+        prior_reasoning: String,
+        prior_reasoning_open: bool,
+        prior_text_started: bool,
+    ) {
+        if !prior_text.is_empty() {
+            self.prior_prefix_for_dedup = Some(prior_text.clone());
+            self.text = prior_text;
+        }
+        self.reasoning = prior_reasoning;
+        self.thinking_open = prior_reasoning_open;
+        self.started = prior_text_started;
     }
 
     fn process_data_frame(&mut self, data: &str, out: &mut Vec<laravel::Result<StepEvent>>) {
@@ -1722,40 +2199,27 @@ impl WireSseParser for ResponsesWireAccumulator {
         match v.get("type").and_then(Value::as_str).unwrap_or("") {
             "response.reasoning.delta" | "response.reasoning_summary_text.delta" => {
                 self.mark_first_token();
-                if !self.thinking_open {
-                    self.thinking_open = true;
-                    out.push(Ok(StepEvent::ReasoningStart {
-                        id: "rsn_0".into(),
-                    }));
-                }
-                if let Some(d) = v.get("delta").and_then(Value::as_str) {
-                    self.reasoning.push_str(d);
-                    out.push(Ok(StepEvent::ReasoningDelta {
-                        id: "rsn_0".into(),
-                        delta: d.to_string(),
-                    }));
+                // Do not reopen reasoning if visible text already started in a prior continuation prefix
+                if !self.started {
+                    if !self.thinking_open {
+                        self.thinking_open = true;
+                        out.push(Ok(StepEvent::ReasoningStart {
+                            id: "rsn_0".into(),
+                        }));
+                    }
+                    if let Some(d) = v.get("delta").and_then(Value::as_str) {
+                        self.reasoning.push_str(d);
+                        out.push(Ok(StepEvent::ReasoningDelta {
+                            id: "rsn_0".into(),
+                            delta: d.to_string(),
+                        }));
+                    }
                 }
             }
             "response.output_text.delta" => {
                 self.mark_first_token();
-                if self.thinking_open {
-                    self.thinking_open = false;
-                    out.push(Ok(StepEvent::ReasoningEnd {
-                        id: "rsn_0".into(),
-                    }));
-                }
-                if !self.started {
-                    self.started = true;
-                    out.push(Ok(StepEvent::TextStart {
-                        id: "txt_0".into(),
-                    }));
-                }
                 if let Some(d) = v.get("delta").and_then(Value::as_str) {
-                    self.text.push_str(d);
-                    out.push(Ok(StepEvent::TextDelta {
-                        id: "txt_0".into(),
-                        delta: d.to_string(),
-                    }));
+                    self.emit_deduped_text(d, false, out);
                 }
             }
             "response.output_item.added" => {
@@ -1801,7 +2265,7 @@ impl WireSseParser for ResponsesWireAccumulator {
                         self.calls.entry(item_id.to_string()).or_default().args = a.to_string();
                     }
                     let key = item_id.to_string();
-                    self.flush_call(&key, out);
+                    self.stage_completed_call(&key);
                 }
             }
             "response.output_item.done" => {
@@ -1810,7 +2274,7 @@ impl WireSseParser for ResponsesWireAccumulator {
                     && let Some(item_id) = item.get("id").and_then(Value::as_str)
                 {
                     let key = item_id.to_string();
-                    self.flush_call(&key, out);
+                    self.stage_completed_call(&key);
                 }
             }
             "response.completed" | "response.incomplete" | "response.done" => {
@@ -1845,6 +2309,9 @@ impl WireSseParser for ResponsesWireAccumulator {
             return;
         }
         self.finished = true;
+        if self.prior_prefix_for_dedup.is_some() && !self.dedup_probe_buf.is_empty() {
+            self.emit_deduped_text("", true, out);
+        }
         if self.thinking_open {
             self.thinking_open = false;
             out.push(Ok(StepEvent::ReasoningEnd {
@@ -1859,15 +2326,17 @@ impl WireSseParser for ResponsesWireAccumulator {
         }
         let remaining_keys: Vec<String> = self.calls.keys().cloned().collect();
         for k in remaining_keys {
-            self.flush_call(&k, out);
+            self.stage_completed_call(&k);
+        }
+        for tc in &self.ready_tools {
+            self.emitted_tools_count += 1;
+            out.push(Ok(StepEvent::ToolCall(tc.clone())));
         }
 
-        // Update Incremental Continuation Cursor so the NEXT step in the tool loop sends ONLY new delta items!
         if self.save_cursor {
             if let Some(ref rid) = self.response_id {
                 let mut next_hashes = self.sent_item_hashes.clone();
-                // Account for the assistant output items generated in this response that will appear in `request.messages` next step
-                for tc in &self.emitted_tools {
+                for tc in &self.ready_tools {
                     let args_str = if tc.arguments.is_string() {
                         tc.arguments.as_str().unwrap_or("{}").to_string()
                     } else {
@@ -1916,7 +2385,7 @@ impl WireSseParser for ResponsesWireAccumulator {
             self.bus.as_deref(),
         );
 
-        let finish_reason = if !self.emitted_tools.is_empty() {
+        let finish_reason = if !self.ready_tools.is_empty() {
             FinishReason::ToolCalls
         } else {
             FinishReason::Stop
@@ -1925,7 +2394,7 @@ impl WireSseParser for ResponsesWireAccumulator {
         out.push(Ok(StepEvent::Finish(StepResponse {
             text: self.text.clone(),
             reasoning: self.reasoning.clone(),
-            tool_calls: self.emitted_tools.clone(),
+            tool_calls: self.ready_tools.clone(),
             finish_reason,
             raw_finish_reason: None,
             usage: self.usage.clone(),
@@ -1940,7 +2409,8 @@ impl WireSseParser for ResponsesWireAccumulator {
 }
 
 /// Chat Completions SSE Accumulator with native support for MiniMax (`MiniMax-M2.7`), DeepSeek,
-/// OpenCode Go (`kimi-k2.5`, `minimax-m2.7`), Kimi Code, and Z.AI (`reasoning_content` + `<think>` tag splitter + streamed tool calls).
+/// OpenCode Go (`kimi-k2.5`, `minimax-m2.7`, `deepseek-v4.1-flash`), Kimi Code, and Z.AI
+/// (`reasoning_content` + `<think>` tag splitter + streamed tool calls + `finish_reason` tracking + prefix-overlap dedup).
 struct ChatCompletionsWireAccumulator {
     provider: String,
     model: String,
@@ -1954,10 +2424,14 @@ struct ChatCompletionsWireAccumulator {
     thinking_open: bool,
     inside_inline_think_tag: bool,
     pending_tag_probe: String,
+    saw_remote_finish_reason: Option<String>,
+    prior_prefix_for_dedup: Option<String>,
+    dedup_probe_buf: String,
     response_id: Option<String>,
     text: String,
     reasoning: String,
     tool_slots: BTreeMap<usize, PendingCallBuf>,
+    emitted_tools_count: usize,
     usage: Usage,
 }
 
@@ -1983,10 +2457,14 @@ impl ChatCompletionsWireAccumulator {
             thinking_open: false,
             inside_inline_think_tag: false,
             pending_tag_probe: String::new(),
+            saw_remote_finish_reason: None,
+            prior_prefix_for_dedup: None,
+            dedup_probe_buf: String::new(),
             response_id: None,
             text: String::new(),
             reasoning: String::new(),
             tool_slots: BTreeMap::new(),
+            emitted_tools_count: 0,
             usage: Usage::default(),
         }
     }
@@ -1999,6 +2477,11 @@ impl ChatCompletionsWireAccumulator {
 
     fn emit_reasoning_chunk(&mut self, chunk: &str, out: &mut Vec<laravel::Result<StepEvent>>) {
         if chunk.is_empty() {
+            return;
+        }
+        // If we are resuming mid-sentence after visible text already started, suppress redundant re-thinking emissions
+        if self.started {
+            self.reasoning.push_str(chunk);
             return;
         }
         if !self.thinking_open {
@@ -2015,6 +2498,25 @@ impl ChatCompletionsWireAccumulator {
     }
 
     fn emit_clean_text_chunk(&mut self, chunk: &str, out: &mut Vec<laravel::Result<StepEvent>>) {
+        if let Some(prior) = self.prior_prefix_for_dedup.clone() {
+            self.dedup_probe_buf.push_str(chunk);
+            if self.dedup_probe_buf.len() < 64 && prior.starts_with(&self.dedup_probe_buf) {
+                return;
+            }
+            let overlap = compute_prefix_overlap_bytes(&prior, &self.dedup_probe_buf);
+            let remainder = self.dedup_probe_buf[overlap..].to_string();
+            self.dedup_probe_buf.clear();
+            self.prior_prefix_for_dedup = None;
+            if remainder.is_empty() {
+                return;
+            }
+            self.push_raw_text_chunk(&remainder, out);
+        } else {
+            self.push_raw_text_chunk(chunk, out);
+        }
+    }
+
+    fn push_raw_text_chunk(&mut self, chunk: &str, out: &mut Vec<laravel::Result<StepEvent>>) {
         if chunk.is_empty() {
             return;
         }
@@ -2052,18 +2554,19 @@ impl ChatCompletionsWireAccumulator {
                     self.emit_reasoning_chunk(&thought_part, out);
                     self.pending_tag_probe.drain(..end_idx + "</think>".len());
                     self.inside_inline_think_tag = false;
-                    if self.thinking_open {
+                    if self.thinking_open && !self.started {
                         self.thinking_open = false;
                         out.push(Ok(StepEvent::ReasoningEnd {
                             id: "rsn_0".into(),
                         }));
                     }
-                    // Trim leading newline right after `</think>`
-                    let trimmed_left = self.pending_tag_probe.trim_start_matches(['\r', '\n']).to_string();
+                    let trimmed_left = self
+                        .pending_tag_probe
+                        .trim_start_matches(['\r', '\n'])
+                        .to_string();
                     self.pending_tag_probe = trimmed_left;
                     continue;
                 }
-                // Keep up to 8 trailing bytes in case `</think>` is split across chunks
                 if self.pending_tag_probe.len() > 12 {
                     let safe_cut = self.select_utf8_boundary(self.pending_tag_probe.len() - 8);
                     if safe_cut > 0 {
@@ -2073,7 +2576,7 @@ impl ChatCompletionsWireAccumulator {
                     }
                 }
                 break;
-            } else if self.text.is_empty() && self.pending_tag_probe.trim_start().starts_with('<') {
+            } else if !self.started && self.pending_tag_probe.trim_start().starts_with('<') {
                 let trimmed = self.pending_tag_probe.trim_start();
                 if let Some(start_idx) = self.pending_tag_probe.find("<think>") {
                     let before = self.pending_tag_probe[..start_idx].to_string();
@@ -2084,7 +2587,6 @@ impl ChatCompletionsWireAccumulator {
                     self.inside_inline_think_tag = true;
                     continue;
                 } else if "<think>".starts_with(trimmed) {
-                    // Wait for next chunk to disambiguate partial `<thi`
                     break;
                 } else {
                     let all = std::mem::take(&mut self.pending_tag_probe);
@@ -2112,11 +2614,58 @@ impl WireSseParser for ChatCompletionsWireAccumulator {
         self.finished
     }
 
-    fn has_salvageable_output(&self) -> bool {
-        let has_valid_tool = self.tool_slots.values().any(|s| {
-            !s.name.is_empty() && serde_json::from_str::<Value>(&s.args).is_ok()
-        });
-        has_valid_tool || (!self.text.trim().is_empty() && self.tool_slots.is_empty())
+    fn can_salvage_at_eof_error(&self) -> bool {
+        let all_tools_valid = !self.tool_slots.is_empty()
+            && self
+                .tool_slots
+                .values()
+                .all(|s| !s.name.is_empty() && serde_json::from_str::<Value>(&s.args).is_ok());
+        if !self.tool_slots.is_empty() {
+            return all_tools_valid;
+        }
+        self.saw_remote_finish_reason.is_some()
+    }
+
+    fn can_salvage_partial_text_last_resort(&self) -> bool {
+        let has_txt = !self.text.trim().is_empty()
+            || (!self.inside_inline_think_tag && !self.pending_tag_probe.trim().is_empty());
+        has_txt && self.tool_slots.is_empty()
+    }
+
+    fn emitted_visible_text(&self) -> &str {
+        &self.text
+    }
+
+    fn accumulated_reasoning(&self) -> &str {
+        &self.reasoning
+    }
+
+    fn has_emitted_tool_calls(&self) -> bool {
+        self.emitted_tools_count > 0
+    }
+
+    fn is_reasoning_open(&self) -> bool {
+        self.thinking_open
+    }
+
+    fn is_text_started(&self) -> bool {
+        self.started
+    }
+
+    fn adopt_prior_state(
+        &mut self,
+        prior_text: String,
+        prior_reasoning: String,
+        prior_reasoning_open: bool,
+        prior_text_started: bool,
+    ) {
+        if !prior_text.is_empty() {
+            self.prior_prefix_for_dedup = Some(prior_text.clone());
+            self.text = prior_text;
+        }
+        self.reasoning = prior_reasoning;
+        self.thinking_open = prior_reasoning_open;
+        self.started = prior_text_started;
     }
 
     fn process_data_frame(&mut self, data: &str, out: &mut Vec<laravel::Result<StepEvent>>) {
@@ -2145,6 +2694,13 @@ impl WireSseParser for ChatCompletionsWireAccumulator {
 
         if let Some(choices) = v.get("choices").and_then(Value::as_array) {
             for choice in choices {
+                if let Some(fr) = choice
+                    .get("finish_reason")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    self.saw_remote_finish_reason = Some(fr.to_string());
+                }
                 if let Some(delta) = choice.get("delta") {
                     if let Some(rc) = delta
                         .get("reasoning_content")
@@ -2222,6 +2778,16 @@ impl WireSseParser for ChatCompletionsWireAccumulator {
                 self.emit_clean_text_chunk(&rem, out);
             }
         }
+        if let Some(prior) = self.prior_prefix_for_dedup.take()
+            && !self.dedup_probe_buf.is_empty()
+        {
+            let overlap = compute_prefix_overlap_bytes(&prior, &self.dedup_probe_buf);
+            let remainder = self.dedup_probe_buf[overlap..].to_string();
+            self.dedup_probe_buf.clear();
+            if !remainder.is_empty() {
+                self.push_raw_text_chunk(&remainder, out);
+            }
+        }
         if self.thinking_open {
             self.thinking_open = false;
             out.push(Ok(StepEvent::ReasoningEnd {
@@ -2253,6 +2819,7 @@ impl WireSseParser for ChatCompletionsWireAccumulator {
                 arguments: args,
                 result_id: Some(cid),
             };
+            self.emitted_tools_count += 1;
             emitted_tools.push(tc.clone());
             out.push(Ok(StepEvent::ToolCall(tc)));
         }
@@ -2283,7 +2850,7 @@ impl WireSseParser for ChatCompletionsWireAccumulator {
             reasoning: self.reasoning.clone(),
             tool_calls: emitted_tools,
             finish_reason,
-            raw_finish_reason: None,
+            raw_finish_reason: self.saw_remote_finish_reason.clone(),
             usage: self.usage.clone(),
             provider: self.provider.clone(),
             model: self.model.clone(),
@@ -2355,5 +2922,110 @@ mod tests {
 
         assert_eq!(acc.reasoning, "先检查水密拓扑");
         assert_eq!(acc.text, "已完成圆角底座建模。");
+    }
+
+    #[tokio::test]
+    async fn tail_chunked_decode_error_without_double_newline_salvages_completed_turn_zero_retries() {
+        let chunks: Vec<Result<Vec<u8>, String>> = vec![
+            Ok(b"data: {\"id\":\"c1\",\"choices\":[{\"delta\":{\"reasoning_content\":\"\xe6\x90\x9c\xe7\xb4\xa2\xe4\xb8\xad\"}}]}\n\n".to_vec()),
+            // Final frame lacks trailing `\n\n` AND chunked decoder hits premature EOF (`error decoding response body`)!
+            Ok(b"data: {\"id\":\"c1\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"web_search\",\"arguments\":\"{\\\"query\\\":\\\"deepseek\xe5\xa4\xa7\xe8\x82\xa5\xe9\xb1\xbc\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n".to_vec()),
+            Err("error decoding response body -> end of file before message length reached".into()),
+        ];
+        let initial_stream: RawSseByteStream = Box::new(futures_util::stream::iter(chunks));
+        let initial_acc = ChatCompletionsWireAccumulator::new(
+            "opencode-go".into(),
+            "deepseek-v4.1-flash".into(),
+            true,
+            128,
+            Instant::now(),
+            None,
+        );
+        let retries_called = Arc::new(Mutex::new(0usize));
+        let rc_cl = retries_called.clone();
+
+        let mut stream = Box::pin(drive_resilient_sse_stream(
+            initial_stream,
+            initial_acc,
+            move |_prior_opt, _n| {
+                let rc = rc_cl.clone();
+                async move {
+                    *rc.lock().unwrap() += 1;
+                    Err(laravel::Error::msg("should not need retry"))
+                }
+            },
+        ));
+
+        let mut finish_resp = None;
+        while let Some(item) = stream.next().await {
+            let ev = item.expect("stream should salvage cleanly without error");
+            if let StepEvent::Finish(r) = ev {
+                finish_resp = Some(r);
+            }
+        }
+        assert_eq!(*retries_called.lock().unwrap(), 0);
+        let resp = finish_resp.expect("expected StepEvent::Finish");
+        assert_eq!(resp.tool_calls.len(), 1);
+        assert_eq!(resp.tool_calls[0].name, "web_search");
+        assert_eq!(resp.tool_calls[0].arguments["query"], "deepseek大肥鱼");
+    }
+
+    #[tokio::test]
+    async fn midstream_decode_error_during_thinking_or_partial_text_self_heals_and_dedups_overlap() {
+        // Attempt 1 drops mid-sentence right after streaming `"哼，本鱼就是 DeepSeek 大肥鱼"` (no `finish_reason` yet!)
+        let broken_chunks: Vec<Result<Vec<u8>, String>> = vec![
+            Ok("data: {\"id\":\"c1\",\"choices\":[{\"delta\":{\"content\":\"<think>先立住傲娇人设</think>哼，本鱼就是 DeepSeek 大肥鱼\"}}]}\n\n".as_bytes().to_vec()),
+            Err("error decoding response body -> hyper::Error(Body, IncompleteBody)".into()),
+        ];
+        let initial_stream: RawSseByteStream = Box::new(futures_util::stream::iter(broken_chunks));
+        let initial_acc = ChatCompletionsWireAccumulator::new(
+            "opencode-go".into(),
+            "deepseek-v4.1-flash".into(),
+            true,
+            128,
+            Instant::now(),
+            None,
+        );
+
+        let mut stream = Box::pin(drive_resilient_sse_stream(
+            initial_stream,
+            initial_acc,
+            move |prior_opt, attempt| async move {
+                assert_eq!(attempt, 1);
+                assert_eq!(prior_opt.as_deref(), Some("哼，本鱼就是 DeepSeek 大肥鱼"));
+                // Model accidentally repeats `"DeepSeek 大肥鱼"` at the start of its continuation!
+                let resumed_chunks: Vec<Result<Vec<u8>, String>> = vec![
+                    Ok("data: {\"id\":\"c2\",\"choices\":[{\"delta\":{\"content\":\"DeepSeek 大肥鱼（余小鱼），有什么事快说！\"},\"finish_reason\":\"stop\"}]}\n\n".as_bytes().to_vec()),
+                    Ok(b"data: [DONE]\n\n".to_vec()),
+                ];
+                let s: RawSseByteStream = Box::new(futures_util::stream::iter(resumed_chunks));
+                let a = ChatCompletionsWireAccumulator::new(
+                    "opencode-go".into(),
+                    "deepseek-v4.1-flash".into(),
+                    true,
+                    128,
+                    Instant::now(),
+                    None,
+                );
+                Ok((s, a))
+            },
+        ));
+
+        let mut streamed_visible = String::new();
+        let mut final_resp = None;
+        while let Some(item) = stream.next().await {
+            let ev = item.expect("self-healing stream must not emit Err");
+            match ev {
+                StepEvent::TextDelta { delta, .. } => streamed_visible.push_str(&delta),
+                StepEvent::Finish(r) => final_resp = Some(r),
+                _ => {}
+            }
+        }
+        let resp = final_resp.expect("expected StepEvent::Finish");
+        assert_eq!(
+            streamed_visible,
+            "哼，本鱼就是 DeepSeek 大肥鱼（余小鱼），有什么事快说！"
+        );
+        assert_eq!(resp.text, streamed_visible);
     }
 }
